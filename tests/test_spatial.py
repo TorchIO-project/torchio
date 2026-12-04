@@ -102,6 +102,31 @@ class TestSpatial:
 
 
 class TestResample:
+    @pytest.mark.parametrize("fill", [0.0, -1000.0])
+    def test_linear_upsampling_keeps_faces_edges_and_corners(self, fill: float) -> None:
+        data = torch.full((1, 10, 10, 10), 100.0)
+        subject = tio.Subject(t1=tio.ScalarImage(data))
+        result = tio.Resample(0.5, default_pad_value=fill)(subject)
+        torch.testing.assert_close(result.t1.data, torch.full((1, 20, 20, 20), 100.0))
+
+    @pytest.mark.parametrize("shape", [(5, 7, 9), (5, 7, 1)])
+    def test_linear_half_voxel_limits(self, shape: tuple[int, int, int]) -> None:
+        data = torch.stack([torch.full(shape, 100.0), torch.full(shape, 200.0)])
+        minima = torch.tensor([-12.0, 7.0])
+        i, j, k = shape
+        data[:, i // 2, j // 2, k // 2] = minima
+        subject = tio.Subject(t1=tio.ScalarImage(data))
+
+        # Output index 0 maps to -0.5 and the last index maps to n - 0.5.
+        affine = np.eye(4)
+        affine[:3, 3] = -0.5
+        result = tio.Resample(((i + 1, j + 1, k + 1), affine))(subject).t1.data
+        torch.testing.assert_close(result[:, 0, 0, 0], torch.tensor([100.0, 200.0]))
+        for axis in (1, 2, 3):
+            outside = result.select(axis, -1)
+            expected = minima[:, None, None].expand_as(outside)
+            torch.testing.assert_close(outside, expected)
+
     def test_spacing_target_changes_shape_and_affine(self) -> None:
         subject = _make_subject(shape=(12, 12, 12), spacing=(1.0, 1.0, 1.0))
         transformed = tio.Resample(2)(subject)
@@ -391,6 +416,22 @@ class TestAffine:
 
 
 class TestSpatialPerInstance:
+    @pytest.mark.parametrize("per_instance", [False, True])
+    def test_subvoxel_translation_preserves_constant_images(
+        self, per_instance: bool
+    ) -> None:
+        subjects = [
+            tio.Subject(t1=tio.ScalarImage(torch.full((1, 5, 7, 9), value)))
+            for value in (100.0, 200.0)
+        ]
+        batch = tio.SubjectsBatch.from_subjects(subjects)
+        expected = batch.t1.data.clone()
+        # All shifts stay inside the half-voxel extent on each axis.
+        transform = AffineTransform(
+            translation=(0.26, 0.35), default_pad_value=0.0, per_instance=per_instance
+        )
+        torch.testing.assert_close(transform(batch).t1.data, expected)
+
     def _identical_batch(
         self,
         batch_size: int = 4,
