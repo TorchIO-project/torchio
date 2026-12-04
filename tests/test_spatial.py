@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import SimpleITK as sitk
 import torch
 
 import torchio as tio
@@ -126,6 +127,36 @@ class TestResample:
             outside = result.select(axis, -1)
             expected = minima[:, None, None].expand_as(outside)
             torch.testing.assert_close(outside, expected)
+
+    def test_linear_resampling_matches_simpleitk_at_image_boundaries(self) -> None:
+        values = np.arange(1, 61, dtype=np.float32).reshape(5, 4, 3)
+        # TorchIO tensors use I,J,K. SimpleITK's array interface uses K,J,I.
+        source = sitk.GetImageFromArray(values.T)
+        source.SetSpacing((1.0, 2.0, 4.0))
+
+        # Sample both half-voxel limits and their neighbors at quarter-voxel steps.
+        target = sitk.Image([4 * n + 3 for n in source.GetSize()], sitk.sitkFloat32)
+        target.SetSpacing([s / 4 for s in source.GetSpacing()])
+        target.SetOrigin([-0.75 * s for s in source.GetSpacing()])
+        fill = -37.0
+        expected = sitk.Resample(
+            source, target, sitk.Transform(), sitk.sitkLinear, fill
+        )
+
+        # Express the same SimpleITK (LPS) grids in TorchIO's RAS frame.
+        source_affine = np.diag([-1.0, -2.0, 4.0, 1.0])
+        target_to_source = np.diag([0.25, 0.25, 0.25, 1.0])
+        target_to_source[:3, 3] = -0.75
+        subject = tio.Subject(t1=tio.ScalarImage(values[None], affine=source_affine))
+        transform = tio.Resample(
+            (target.GetSize(), source_affine @ target_to_source), default_pad_value=fill
+        )
+        np.testing.assert_allclose(
+            transform(subject).t1.data[0].numpy(),
+            sitk.GetArrayFromImage(expected).T,
+            rtol=1e-6,
+            atol=1e-5,
+        )
 
     def test_spacing_target_changes_shape_and_affine(self) -> None:
         subject = _make_subject(shape=(12, 12, 12), spacing=(1.0, 1.0, 1.0))
@@ -445,6 +476,21 @@ class TestSpatialPerInstance:
             tio.Subject(t1=tio.ScalarImage(data.clone())) for _ in range(batch_size)
         ]
         return tio.SubjectsBatch.from_subjects(subjects)
+
+    def test_per_instance_nearest_uses_nonzero_fill(self) -> None:
+        batch = self._identical_batch(batch_size=2, shape=(5, 4, 3))
+        fill = -17.0
+        expected = torch.full_like(batch.t1.data, fill)
+        expected[:, :, 1:] = batch.t1.data[:, :, :-1]
+        transform = AffineTransform(
+            translation=(0.75, 0, 0),
+            image_interpolation="nearest",
+            default_pad_value=fill,
+            per_instance=True,
+        )
+        result = transform(batch)
+        assert "_batched_keys" in result.applied_transforms[-1].params
+        torch.testing.assert_close(result.t1.data, expected, rtol=0, atol=0)
 
     def test_per_instance_rotations_differ(self) -> None:
         torch.manual_seed(0)
