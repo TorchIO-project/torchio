@@ -273,7 +273,9 @@ class Spatial(SpatialTransform):
             [Cardoso et al., MICCAI 2015](https://link.springer.com/chapter/10.1007/978-3-319-24571-3_81).
         default_pad_value: Fill rule for out-of-bounds intensity
             voxels.  `"minimum"` (default), `"mean"`, `"otsu"`,
-            or a numeric value.
+            or a numeric value. Linear interpolation extends the edge
+            intensities to the half-voxel boundary. Along an axis of
+            length `n`, coordinates in `[-0.5, n - 0.5)` are inside.
         default_pad_label: Numeric fill value for out-of-bounds label
             voxels.
         **kwargs: See [`Transform`][torchio.Transform].
@@ -1255,14 +1257,19 @@ def _resample_image_batch(
         # Antialias: blur ScalarImages before downsampling.
         if antialias and not is_label:
             data = _antialias_batch(data, input_affine, output_affine)
-        sampler = _sample_batch if per_sample is None else _sample_batch_per_sample
-        img_batch.data = sampler(
-            data,
-            grid,
-            input_shape=input_shape,
-            interpolation=interpolation,
-            fill_value=fill_value,
-        )
+        if not is_label and interpolation == "linear":
+            img_batch.data = _sample_linear_intensity(
+                data, grid, input_shape=input_shape, fill_value=fill_value
+            )
+        else:
+            sampler = _sample_batch if per_sample is None else _sample_batch_per_sample
+            img_batch.data = sampler(
+                data,
+                grid,
+                input_shape=input_shape,
+                interpolation=interpolation,
+                fill_value=fill_value,
+            )
     _restore_spatial_output_affines(
         img_batch,
         original_data=original_data,
@@ -1376,9 +1383,7 @@ def _resample_label_partial_volume(
     # In-bounds voxels keep partition of unity (channels sum to ~1). Near the
     # border, the channel sum equals the in-bounds fraction of the sampling
     # neighborhood. A voxel sampled mostly (>50%) from outside the input is
-    # treated as out-of-bounds and set to default_pad_label, matching the
-    # `mask > 0.5` fill convention used for intensity images in
-    # `_sample_batch_grid_sample`.
+    # treated as out-of-bounds and set to default_pad_label.
     in_bounds = sampled.sum(dim=1) > 0.5
     resampled = torch.where(
         in_bounds,
@@ -1824,6 +1829,33 @@ def _voxel_coordinates_to_grid_batched(
     return rearrange(grid, "b i j k d -> b k j i d")
 
 
+def _sample_linear_intensity(
+    data: Tensor,
+    voxel_grid: Tensor,
+    *,
+    input_shape: TypeThreeInts,
+    fill_value: float | Tensor,
+) -> Tensor:
+    """Linearly sample scalar images within ITK's half-voxel extent."""
+    if voxel_grid.ndim == 4:
+        voxel_grid = voxel_grid.unsqueeze(0)
+    grid = _voxel_coordinates_to_grid_batched(voxel_grid, input_shape)
+    sampled = functional.grid_sample(
+        rearrange(data, "b c i j k -> b c k j i").float(),
+        grid.expand(data.shape[0], -1, -1, -1, -1),
+        mode="bilinear",
+        padding_mode="border",
+        align_corners=True,
+    )
+    sampled = rearrange(sampled, "b c k j i -> b c i j k")
+
+    upper = voxel_grid.new_tensor(input_shape) - 0.5
+    inside = ((voxel_grid >= -0.5) & (voxel_grid < upper)).all(dim=-1)
+    fill = _prepare_fill_value(fill_value, sampled)
+    filled = torch.where(inside.unsqueeze(1), sampled, 0.0 if fill is None else fill)
+    return filled.to(data.dtype)
+
+
 def _sample_batch_grid_sample_per_sample(
     data: Tensor,
     voxel_grid: Tensor,
@@ -2066,8 +2098,8 @@ def _prepare_fill_value(
 ) -> Tensor | None:
     """Convert a fill value to a broadcast-compatible tensor.
 
-    Returns `None` when the fill is zero (so the caller can skip the
-    masking step, since `grid_sample` already pads with zeros).
+    A Python scalar fill of zero returns `None`, allowing samplers
+    with zero padding to skip the masking step.
     """
     if isinstance(fill_value, Tensor):
         fill_tensor = fill_value.to(device=reference.device, dtype=reference.dtype)
