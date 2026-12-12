@@ -87,3 +87,25 @@ class TestSequentialLabels:
         restored = transformed.apply_inverse_transform()
 
         torch.testing.assert_close(restored.images["seg"].data, original)
+
+    def test_unbatch_then_inverse_restores_each_sample(self) -> None:
+        """Inverting a single unbatched subject must use only its own
+        remapping, not the whole batch's.
+        """
+        data0 = torch.zeros(1, 4, 4, 4, dtype=torch.float32)
+        data0[0, 0, 0, 0] = 5
+        data1 = torch.zeros(1, 4, 4, 4, dtype=torch.float32)
+        data1[0, 0, 0, 0] = 7
+
+        sub0 = tio.Subject(seg=tio.LabelMap(data0))
+        sub1 = tio.Subject(seg=tio.LabelMap(data1))
+        batch = tio.SubjectsBatch.from_subjects([sub0, sub1])
+
+        transformed = tio.SequentialLabels()(batch)
+        unbatched = transformed.unbatch()
+
+        restored0 = unbatched[0].apply_inverse_transform()
+        restored1 = unbatched[1].apply_inverse_transform()
+
+        torch.testing.assert_close(restored0.seg.data, data0)
+        torch.testing.assert_close(restored1.seg.data, data1)
