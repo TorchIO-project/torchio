@@ -23,6 +23,11 @@ class SequentialLabels(Transform):
         The background (label 0) is always mapped to 0. Even if there
         are no zeros in the input, zero will appear in the output.
 
+    Note:
+        Each sample in a batch is renumbered from its own set of label
+        values, since different subjects can have different labels
+        present.
+
     Args:
         **kwargs: See [`Transform`][torchio.Transform].
 
@@ -35,14 +40,20 @@ class SequentialLabels(Transform):
         super().__init__(**kwargs)
 
     def make_params(self, batch: SubjectsBatch) -> dict[str, Any]:
-        """Compute the remapping from the first sample's labels."""
-        remappings: dict[str, dict[int, int]] = {}
+        """Compute the remapping from each sample's own labels."""
+        params: dict[str, Any] = {}
+        batched_keys: list[str] = []
         for name, img_batch in batch.images.items():
             if not issubclass(img_batch._image_class, LabelMap):
                 continue
-            unique = sorted(int(v) for v in img_batch.data[0].unique().tolist())
-            remappings[name] = {old: new for new, old in enumerate(unique)}
-        return {"remappings": remappings}
+            sample_remappings = []
+            for sample_data in img_batch.data:
+                unique = sorted(int(v) for v in sample_data.unique().tolist())
+                sample_remappings.append({old: new for new, old in enumerate(unique)})
+            params[name] = sample_remappings
+            batched_keys.append(name)
+        self._tag_batched(params, batch, batch.batch_size, None, batched_keys)
+        return params
 
     def apply_transform(
         self,
@@ -50,14 +61,13 @@ class SequentialLabels(Transform):
         params: dict[str, Any],
     ) -> SubjectsBatch:
         """Apply sequential renumbering."""
-        remappings = params["remappings"]
         for name, img_batch in batch.images.items():
-            if name not in remappings:
+            if name not in params:
                 continue
-            remapping = remappings[name]
             data = torch.zeros_like(img_batch.data)
-            for old, new in remapping.items():
-                data[img_batch.data == old] = new
+            for sample_index, remapping in enumerate(params[name]):
+                for old, new in remapping.items():
+                    data[sample_index][img_batch.data[sample_index] == old] = new
             img_batch.data = data
         return batch
 
@@ -69,7 +79,7 @@ class SequentialLabels(Transform):
     def inverse(self, params: dict[str, Any]) -> _SequentialLabelsInverse:
         """Invert by restoring original label values."""
         return _SequentialLabelsInverse(
-            remappings=params["remappings"],
+            remappings=params,
             copy=False,
         )
 
@@ -80,7 +90,7 @@ class _SequentialLabelsInverse(Transform):
     def __init__(
         self,
         *,
-        remappings: dict[str, dict[int, int]],
+        remappings: dict[str, Any],
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -94,12 +104,21 @@ class _SequentialLabelsInverse(Transform):
         batch: SubjectsBatch,
         params: dict[str, Any],
     ) -> SubjectsBatch:
+        # When this inverse is built from still-batched params (e.g. calling
+        # apply_inverse_transform directly on a SubjectsBatch), each entry is
+        # a list with one remapping per sample. Once the history has been
+        # sliced down to a single subject, each entry is just that
+        # subject's own remapping dict.
+        still_batched = "_batched_keys" in self._remappings
         for name, img_batch in batch.images.items():
             if name not in self._remappings:
                 continue
-            inverse = {v: k for k, v in self._remappings[name].items()}
+            value = self._remappings[name]
+            sample_remappings = value if still_batched else [value]
             data = torch.zeros_like(img_batch.data)
-            for old, new in inverse.items():
-                data[img_batch.data == old] = new
+            for sample_index, remapping in enumerate(sample_remappings):
+                inverse = {v: k for k, v in remapping.items()}
+                for old, new in inverse.items():
+                    data[sample_index][img_batch.data[sample_index] == old] = new
             img_batch.data = data
         return batch
