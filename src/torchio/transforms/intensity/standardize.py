@@ -52,11 +52,17 @@ class Standardize(IntensityTransform):
     def make_params(self, batch: SubjectsBatch) -> dict[str, Any]:
         """Compute mean and std for each image of each sample in the batch.
 
+        Stored as top-level per-name keys (rather than nested under one
+        "stats" dict) so _tag_batched/_slice_params can slice each
+        image's own statistics out per subject when the batch is later
+        split with SubjectsBatch.unbatch().
+
         Returns:
             Dict mapping image names to one `(mean, std)` pair per sample.
         """
         images = self._get_images(batch)
-        stats: dict[str, list[tuple[float, float]]] = {}
+        params: dict[str, Any] = {}
+        batched_keys: list[str] = []
         for name, img_batch in images.items():
             per_sample: list[tuple[float, float]] = []
             for index in range(len(img_batch.data)):
@@ -77,8 +83,10 @@ class Standardize(IntensityTransform):
                 mean = float(values.float().mean().item())
                 std = float(values.float().std().item())
                 per_sample.append((mean, std))
-            stats[name] = per_sample
-        return {"stats": stats}
+            params[name] = per_sample
+            batched_keys.append(name)
+        self._tag_batched(params, batch, batch.batch_size, None, batched_keys)
+        return params
 
     def apply_transform(
         self,
@@ -86,12 +94,11 @@ class Standardize(IntensityTransform):
         params: dict[str, Any],
     ) -> SubjectsBatch:
         """Subtract mean and divide by std for each selected image."""
-        stats = params["stats"]
         for name, img_batch in self._get_images(batch).items():
-            if name not in stats:
+            if name not in params:
                 continue
             data = img_batch.data.float()
-            for index, (mean, std) in enumerate(stats[name]):
+            for index, (mean, std) in enumerate(params[name]):
                 if std == 0:
                     msg = (
                         f"Standard deviation is zero for masked values in"
@@ -109,7 +116,8 @@ class Standardize(IntensityTransform):
 
     def inverse(self, params: dict[str, Any]) -> _StandardizeInverse:
         """Build the inverse using the recorded mean and std."""
-        return _StandardizeInverse(stats=params["stats"], copy=False)
+        stats = {key: value for key, value in params.items() if not key.startswith("_")}
+        return _StandardizeInverse(stats=stats, copy=False)
 
 
 class _StandardizeInverse(IntensityTransform):
@@ -118,7 +126,7 @@ class _StandardizeInverse(IntensityTransform):
     def __init__(
         self,
         *,
-        stats: dict[str, list[tuple[float, float]]],
+        stats: dict[str, Any],
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -138,7 +146,14 @@ class _StandardizeInverse(IntensityTransform):
             if name not in self._stats:
                 continue
             data = img_batch.data.float()
-            for index, (mean, std) in enumerate(self._stats[name]):
+            # A list means this value still covers every sample in the batch
+            # (never sliced, or a direct single-sample call where the list
+            # already has one entry). Once SubjectsBatch.unbatch slices
+            # per-instance history down to one subject, its own entry is no
+            # longer wrapped in a list.
+            value = self._stats[name]
+            sample_stats = value if isinstance(value, list) else [value]
+            for index, (mean, std) in enumerate(sample_stats):
                 if std == 0:
                     continue
                 data[index] = data[index] * std + mean

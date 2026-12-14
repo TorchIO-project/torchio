@@ -367,3 +367,23 @@ class TestBatchInputRange:
                 atol=1e-5,
                 rtol=0,
             )
+
+    def test_unbatch_then_invert_restores_each_subject(self) -> None:
+        subjects = [
+            tio.Subject(
+                t1=tio.ScalarImage(torch.linspace(0, stop, 64).reshape(1, 4, 4, 4))
+            )
+            for stop in (1.0, 1000.0, 7.5)
+        ]
+        originals = [subject.t1.data.clone() for subject in subjects]
+        batch = tio.SubjectsBatch.from_subjects(subjects)
+        transformed = tio.Normalize(out_min=0.0, out_max=1.0)(batch)
+
+        for index, original in enumerate(originals):
+            restored = transformed.unbatch()[index].apply_inverse_transform()
+            torch.testing.assert_close(
+                restored.t1.data,
+                original,
+                atol=1e-4,
+                rtol=0,
+            )

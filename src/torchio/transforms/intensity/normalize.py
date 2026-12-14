@@ -128,9 +128,13 @@ class Normalize(IntensityTransform):
             params["in_max"] = self.in_max.sample_1d()
         else:
             # Otherwise, compute per-image input range from percentiles.
-            in_ranges: dict[str, list[tuple[float, float]]] = {}
+            # Stored as top-level per-name keys (rather than nested under
+            # one "in_ranges" dict) so _tag_batched/_slice_params can slice
+            # each image's own range out per subject, the same way
+            # SequentialLabels slices its per-sample remappings.
+            in_range_keys: list[str] = []
             for name, img_batch in self._get_images(batch).items():
-                in_ranges[name] = [
+                params[name] = [
                     _percentile_range(
                         img_batch.data[index],
                         self._get_mask(img_batch, batch, index),
@@ -140,10 +144,12 @@ class Normalize(IntensityTransform):
                     )
                     for index in range(len(img_batch.data))
                 ]
-            params["in_ranges"] = in_ranges
+                in_range_keys.append(name)
 
         if n is not None:
-            self._tag_batched(params, batch, n, None, ["out_min", "out_max"])
+            self._tag_batched(
+                params, batch, n, None, ["out_min", "out_max", *in_range_keys]
+            )
         return params
 
     @property
@@ -161,10 +167,9 @@ class Normalize(IntensityTransform):
             if "in_min" in params:
                 ranges = [(params["in_min"], params["in_max"])] * len(data)
             else:
-                in_ranges = params.get("in_ranges", {})
-                if name not in in_ranges:
+                if name not in params:
                     continue
-                ranges = in_ranges[name]
+                ranges = params[name]
 
             in_min, in_max = _broadcast_ranges(ranges, data)
             in_range = in_max - in_min
@@ -200,12 +205,21 @@ class Normalize(IntensityTransform):
 
     def inverse(self, params: dict[str, Any]) -> _RescaleInverse:
         """Build the inverse transform from recorded parameters."""
+        in_min = params.get("in_min")
+        in_max = params.get("in_max")
+        if in_min is not None and in_max is not None:
+            in_ranges = None
+        else:
+            in_ranges = {
+                key: value for key, value in params.items() if not key.startswith("_")
+                and key not in ("out_min", "out_max")
+            } or None
         return _RescaleInverse(
             out_min=params["out_min"],
             out_max=params["out_max"],
-            in_min=params.get("in_min"),
-            in_max=params.get("in_max"),
-            in_ranges=params.get("in_ranges"),
+            in_min=in_min,
+            in_max=in_max,
+            in_ranges=in_ranges,
             copy=False,
         )
 
@@ -251,7 +265,7 @@ class _RescaleInverse(IntensityTransform):
         out_max: float | list[float],
         in_min: float | None,
         in_max: float | None,
-        in_ranges: dict[str, list[tuple[float, float]]] | None,
+        in_ranges: dict[str, Any] | None,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -276,7 +290,13 @@ class _RescaleInverse(IntensityTransform):
             if self._in_min is not None and self._in_max is not None:
                 ranges = [(self._in_min, self._in_max)] * len(data)
             elif self._in_ranges is not None and name in self._in_ranges:
-                ranges = self._in_ranges[name]
+                # A list means this value still covers every sample in the
+                # batch (never sliced, or a direct single-sample call where
+                # the list already has one entry). Once SubjectsBatch.unbatch
+                # slices per-instance history down to one subject, its own
+                # entry is no longer wrapped in a list.
+                value = self._in_ranges[name]
+                ranges = value if isinstance(value, list) else [value]
             else:
                 continue
 
