@@ -263,3 +263,23 @@ class TestParameterRangeEdgeCases:
     def test_invalid_tuple_length_raises(self) -> None:
         with pytest.raises(ValueError, match="1, 2, 3, or 6"):
             _ParameterRange((1.0, 2.0, 3.0, 4.0))
+
+    def test_reversed_range_raises(self) -> None:
+        with pytest.raises(ValueError, match="lower bound"):
+            _ParameterRange((0.2, 0.05))
+
+    def test_reversed_per_axis_range_raises(self) -> None:
+        with pytest.raises(ValueError, match="lower bound"):
+            _ParameterRange((0, 1, 5, -5, 0, 1))
+
+    def test_reversed_mixed_axis_range_raises(self) -> None:
+        with pytest.raises(ValueError, match="lower bound"):
+            _ParameterRange((0, tio.Choice([0, 90]), (10, -10)))
+
+    def test_reversed_range_fails_at_construction(self) -> None:
+        with pytest.raises(ValueError, match="lower bound"):
+            tio.Noise(std=(0.2, 0.05))
+
+    def test_equal_bounds_allowed(self) -> None:
+        pr = _ParameterRange((1.0, 1.0))
+        assert pr.sample_1d() == 1.0
