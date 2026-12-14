@@ -177,6 +177,7 @@ class _ParameterRange:
                 f" got {type(value).__name__}"
             )
             raise TypeError(msg)
+        _check_bounds(self._axes)
 
     @property
     def is_deterministic(self) -> bool:
@@ -376,6 +377,16 @@ def _parse_single(spec: object) -> AxisSpec:
         f" or Distribution, got {type(spec).__name__}"
     )
     raise TypeError(msg)
+
+
+def _check_bounds(axes: tuple[AxisSpec, AxisSpec, AxisSpec]) -> None:
+    """Raise if any `(lo, hi)` axis range has `lo > hi`."""
+    for axis in axes:
+        if isinstance(axis, tuple):
+            lo, hi = axis
+            if lo > hi:
+                msg = f"Range lower bound must be <= upper bound, got ({lo}, {hi})"
+                raise ValueError(msg)
 
 
 # ── Convenience constructors ─────────────────────────────────────────
