@@ -211,8 +211,9 @@ class Normalize(IntensityTransform):
             in_ranges = None
         else:
             in_ranges = {
-                key: value for key, value in params.items() if not key.startswith("_")
-                and key not in ("out_min", "out_max")
+                key: value
+                for key, value in params.items()
+                if not key.startswith("_") and key not in ("out_min", "out_max")
             } or None
         return _RescaleInverse(
             out_min=params["out_min"],
