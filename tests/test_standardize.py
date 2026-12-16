@@ -146,3 +146,51 @@ class TestBatch:
                 atol=1e-4,
                 rtol=0,
             )
+
+    def test_image_named_like_reserved_key_does_not_collide(self) -> None:
+        # An image literally named "_batch_size" must not overwrite
+        # _tag_batched's own bookkeeping: per-image stats are kept under
+        # a reserved "_stats" key, not as top-level dict keys.
+        torch.manual_seed(0)
+        subjects = [
+            tio.Subject(_batch_size=tio.ScalarImage(torch.randn(1, 4, 4, 4) + 10))
+            for _ in range(2)
+        ]
+        batch = tio.SubjectsBatch.from_subjects(subjects)
+        result = tio.Standardize()(batch)
+        params = result.applied_transforms[-1].params
+        assert params["_batch_size"] == 2
+        data = result.images["_batch_size"].data
+        for index in range(len(data)):
+            assert abs(data[index].mean().item()) < 0.01
+            assert abs(data[index].std().item() - 1.0) < 0.01
+
+    def test_per_instance_false_gives_shared_statistics(self) -> None:
+        torch.manual_seed(0)
+        quiet = tio.Subject(t1=tio.ScalarImage(torch.randn(1, 4, 4, 4) + 10))
+        loud = tio.Subject(t1=tio.ScalarImage(torch.randn(1, 4, 4, 4) * 50 + 1000))
+        batch = tio.SubjectsBatch.from_subjects([quiet, loud])
+
+        transform = tio.Standardize(per_instance=False)
+        result = transform(batch)
+        params = result.applied_transforms[-1].params
+
+        # Shared, not per-sample: a single (mean, std) pair for the image,
+        # and no per-instance bookkeeping to slice on unbatch.
+        assert "_batched_keys" not in params
+        assert isinstance(params["_stats"]["t1"], tuple)
+
+        # The pooled statistics come from both samples, not just one, so
+        # "quiet" (mean ~10) is standardized with a much larger std than
+        # its own, landing it far from zero mean / unit std.
+        data = result.images["t1"].data
+        assert abs(data[0].mean().item() - 0.0) > 0.5
+        assert abs(data[0].std().item() - 1.0) > 0.5
+
+
+class TestDocstring:
+    def test_make_params_docstring_matches_behavior(self) -> None:
+        doc = tio.Standardize.make_params.__doc__
+        assert doc is not None
+        assert "_stats" in doc
+        assert "per sample" in doc

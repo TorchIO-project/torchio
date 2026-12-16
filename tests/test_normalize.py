@@ -398,3 +398,53 @@ class TestBatchInputRange:
                 atol=1e-4,
                 rtol=0,
             )
+
+    def test_image_named_like_control_param_does_not_collide(self) -> None:
+        # An image literally named "in_min" must not overwrite the
+        # control parameter of the same name: per-image ranges are kept
+        # under a reserved "_in_ranges" key, not as top-level dict keys.
+        subject = tio.Subject(
+            in_min=tio.ScalarImage(torch.linspace(0, 1, 64).reshape(1, 4, 4, 4)),
+        )
+        transform = tio.Normalize(out_min=0.0, out_max=1.0)
+        result = transform(subject)
+        params = result.applied_transforms[-1].params
+        assert "in_min" not in params
+        assert params["_in_ranges"]["in_min"] == pytest.approx((0.0, 1.0))
+        data = result.in_min.data
+        assert data.min().item() == pytest.approx(0.0, abs=1e-5)
+        assert data.max().item() == pytest.approx(1.0, abs=1e-5)
+
+    def test_per_instance_false_pools_shared_range_on_unbatch(self) -> None:
+        # With per_instance=False, the data-driven input range stays
+        # shared across the batch. Unbatching must not leave a
+        # batch_size-length list in a single subject's history.
+        subjects = [
+            tio.Subject(
+                t1=tio.ScalarImage(torch.linspace(0, stop, 64).reshape(1, 4, 4, 4))
+            )
+            for stop in (1.0, 1000.0, 7.5)
+        ]
+        originals = [subject.t1.data.clone() for subject in subjects]
+        batch = tio.SubjectsBatch.from_subjects(subjects)
+        transform = tio.Normalize(out_min=0.0, out_max=1.0, per_instance=False)
+        transformed = transform(batch)
+
+        params = transformed.applied_transforms[-1].params
+        assert "_batched_keys" not in params
+        assert isinstance(params["_in_ranges"]["t1"], tuple)
+
+        for index, original in enumerate(originals):
+            restored = transformed.unbatch()[index].apply_inverse_transform()
+            # The shared range doesn't cover every sample, so the
+            # round-trip isn't exact, but it must not crash or use a
+            # mismatched (B,) list of ranges on a single subject.
+            assert restored.t1.data.shape == original.shape
+
+
+class TestDocstring:
+    def test_make_params_docstring_matches_behavior(self) -> None:
+        doc = tio.Normalize.make_params.__doc__
+        assert doc is not None
+        assert "_in_ranges" in doc
+        assert "in_ranges" not in doc.replace("_in_ranges", "")
