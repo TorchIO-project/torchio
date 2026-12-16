@@ -104,13 +104,17 @@ class Normalize(IntensityTransform):
     def make_params(self, batch: SubjectsBatch) -> dict[str, Any]:
         """Sample random parameters and compute the input range.
 
-        When per-instance augmentation is active, the output range is
-        sampled independently per batch element; the data-driven input
-        range stays batch-shared.
+        When per-instance augmentation is active, the output range and
+        the data-driven input range are both sampled independently per
+        batch element. Otherwise a single input range is computed from
+        every sample in the batch pooled together, and shared by all of
+        them, reproducing the legacy batch-shared behavior.
 
         Returns:
             Dict with `out_min`, `out_max`, and either `in_min`/`in_max`
-            or `in_ranges` (per image name).
+            or `_in_ranges` (one reserved key mapping each image name to
+            its range, so an image literally named `in_min`, `out_max`,
+            etc. can never overwrite a control parameter).
         """
         n = self._resolve_n(batch)
         out_min = self.out_min.sample_1d(n)
@@ -123,34 +127,44 @@ class Normalize(IntensityTransform):
             "out_max": self._serialize_param(out_max),
         }
         # If explicit in_min/in_max are given, sample them directly.
-        # `in_range_keys` stays empty in this branch: in_min/in_max are a
-        # single batch-shared pair, not per-image keys to slice.
-        in_range_keys: list[str] = []
         if self.in_min is not None and self.in_max is not None:
             params["in_min"] = self.in_min.sample_1d()
             params["in_max"] = self.in_max.sample_1d()
         else:
-            # Otherwise, compute per-image input range from percentiles.
-            # Stored as top-level per-name keys (rather than nested under
-            # one "in_ranges" dict) so _tag_batched/_slice_params can slice
-            # each image's own range out per subject, the same way
-            # SequentialLabels slices its per-sample remappings.
+            # Otherwise, compute the data-driven input range per image.
+            # Nested under one reserved "_in_ranges" key rather than used
+            # as top-level per-name keys, so an image named "in_min" (or
+            # any other control parameter) can't collide with it.
+            in_ranges: dict[str, Any] = {}
             for name, img_batch in self._get_images(batch).items():
-                params[name] = [
-                    _percentile_range(
-                        img_batch.data[index],
-                        self._get_mask(img_batch, batch, index),
+                indices = range(len(img_batch.data)) if n is not None else None
+                if indices is not None:
+                    # Per-instance: one range per sample.
+                    in_ranges[name] = [
+                        _percentile_range(
+                            img_batch.data[index],
+                            self._get_mask(img_batch, batch, index),
+                            pct_low,
+                            pct_high,
+                            name,
+                        )
+                        for index in indices
+                    ]
+                else:
+                    # Shared: pool every sample's (masked) voxels together
+                    # so the whole batch gets one consistent range.
+                    in_ranges[name] = _percentile_range(
+                        img_batch.data,
+                        self._get_mask(img_batch, batch, None),
                         pct_low,
                         pct_high,
                         name,
                     )
-                    for index in range(len(img_batch.data))
-                ]
-                in_range_keys.append(name)
+            params["_in_ranges"] = in_ranges
 
         if n is not None:
             self._tag_batched(
-                params, batch, n, None, ["out_min", "out_max", *in_range_keys]
+                params, batch, n, None, ["out_min", "out_max", "_in_ranges"]
             )
         return params
 
@@ -164,14 +178,18 @@ class Normalize(IntensityTransform):
         params: dict[str, Any],
     ) -> SubjectsBatch:
         """Clip and linearly rescale each selected image."""
+        in_ranges = params.get("_in_ranges", {})
         for name, img_batch in self._get_images(batch).items():
             data = img_batch.data.float()
             if "in_min" in params:
                 ranges = [(params["in_min"], params["in_max"])] * len(data)
             else:
-                if name not in params:
+                if name not in in_ranges:
                     continue
-                ranges = params[name]
+                value = in_ranges[name]
+                # A plain tuple means the range is shared across the whole
+                # batch (per_instance=False, or a single-subject call).
+                ranges = value if isinstance(value, list) else [value] * len(data)
 
             in_min, in_max = _broadcast_ranges(ranges, data)
             in_range = in_max - in_min
@@ -212,11 +230,7 @@ class Normalize(IntensityTransform):
         if in_min is not None and in_max is not None:
             in_ranges = None
         else:
-            in_ranges = {
-                key: value
-                for key, value in params.items()
-                if not key.startswith("_") and key not in ("out_min", "out_max")
-            } or None
+            in_ranges = params.get("_in_ranges") or None
         return _RescaleInverse(
             out_min=params["out_min"],
             out_max=params["out_max"],
@@ -230,13 +244,19 @@ class Normalize(IntensityTransform):
         self,
         img_batch: ImagesBatch,
         batch: SubjectsBatch,
-        index: int = 0,
+        index: int | None = 0,
     ) -> Tensor | None:
-        """Resolve masking_method to a boolean tensor or None."""
+        """Resolve masking_method to a boolean tensor or None.
+
+        `index=None` selects the whole batch tensor (all samples
+        pooled together), used for the per_instance=False shared-range
+        path.
+        """
         if self.masking_method is None:
             return None
+        sample = img_batch.data if index is None else img_batch.data[index]
         if callable(self.masking_method) and not isinstance(self.masking_method, str):
-            return self.masking_method(img_batch.data[index]).bool()
+            return self.masking_method(sample).bool()
         # String key: look up a LabelMap in the batch.
         if isinstance(self.masking_method, str):
             key = self.masking_method
@@ -250,7 +270,8 @@ class Normalize(IntensityTransform):
             if not issubclass(mask_batch._image_class, LabelMap):
                 msg = f'Masking method "{key}" must refer to a LabelMap.'
                 raise TypeError(msg)
-            return mask_batch.data[index].bool()
+            mask_sample = mask_batch.data if index is None else mask_batch.data[index]
+            return mask_sample.bool()
         msg = (
             "masking_method must be None, str, or callable, got"
             f" {type(self.masking_method)}"
@@ -395,7 +416,8 @@ def _percentile_range(
     """Compute the input range from percentiles of (masked) data.
 
     Args:
-        tensor: `(C, I, J, K)` image tensor (first sample).
+        tensor: `(C, I, J, K)` tensor for one sample, or `(B, C, I, J,
+            K)` to pool every sample in the batch into one range.
         mask: Optional boolean mask with compatible shape, or `None`.
         pct_low: Lower percentile (0-100).
         pct_high: Upper percentile (0-100).
