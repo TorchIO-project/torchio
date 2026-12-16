@@ -334,6 +334,29 @@ class SubjectsBatch(Invertible):
 StudiesBatch = SubjectsBatch
 
 
+def _slice_batched_value(value: Any, index: int) -> Any:
+    """Slice one batch element out of a per-instance parameter value.
+
+    Recurses into dicts so a reserved namespace key (for example a
+    transform's own `{name: [per_sample_values]}` mapping, nested
+    under one key to avoid colliding with other parameters) is sliced
+    entry by entry instead of being treated as a single opaque value.
+
+    Args:
+        value: A per-element list, a dict of such lists (possibly
+            nested further), or any other value (returned unchanged).
+        index: The batch element to extract.
+
+    Returns:
+        The value sliced down to a single batch element.
+    """
+    if isinstance(value, dict):
+        return {key: _slice_batched_value(v, index) for key, v in value.items()}
+    if isinstance(value, list):
+        return value[index]
+    return value
+
+
 def _slice_params(
     params: dict[str, Any],
     index: int,
@@ -345,7 +368,7 @@ def _slice_params(
         params: The batch-level parameter dict.
         index: The batch element to extract.
         batched_keys: Names of the params that hold one value per
-            element.
+            element (a list, or a dict of such lists).
 
     Returns:
         A new params dict with per-element values resolved and the
@@ -355,8 +378,8 @@ def _slice_params(
     for key, value in params.items():
         if key in _BATCH_META_KEYS:
             continue
-        if key in batched_keys and isinstance(value, list):
-            sliced[key] = value[index]
+        if key in batched_keys:
+            sliced[key] = _slice_batched_value(value, index)
         else:
             sliced[key] = value
     return sliced
