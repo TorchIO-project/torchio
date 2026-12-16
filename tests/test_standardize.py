@@ -187,6 +187,28 @@ class TestBatch:
         assert abs(data[0].mean().item() - 0.0) > 0.5
         assert abs(data[0].std().item() - 1.0) > 0.5
 
+    def test_per_instance_false_inverse_restores_every_sample(self) -> None:
+        # The shared (mean, std) pair must be replicated across the whole
+        # batch on the inverse path too, not just applied to sample 0.
+        torch.manual_seed(0)
+        subjects = [
+            tio.Subject(t1=tio.ScalarImage(torch.randn(1, 4, 4, 4) * scale + shift))
+            for scale, shift in ((1.0, 10.0), (50.0, 1000.0), (0.5, -5.0), (2.0, 20.0))
+        ]
+        originals = [subject.t1.data.clone() for subject in subjects]
+        batch = tio.SubjectsBatch.from_subjects(subjects)
+        transform = tio.Standardize(per_instance=False)
+        transformed = transform(batch)
+
+        restored = transformed.apply_inverse_transform()
+        for index, original in enumerate(originals):
+            torch.testing.assert_close(
+                restored.images["t1"].data[index],
+                original,
+                atol=1e-4,
+                rtol=0,
+            )
+
 
 class TestDocstring:
     def test_make_params_docstring_matches_behavior(self) -> None:

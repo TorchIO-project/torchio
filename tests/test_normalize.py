@@ -441,6 +441,30 @@ class TestBatchInputRange:
             # mismatched (B,) list of ranges on a single subject.
             assert restored.t1.data.shape == original.shape
 
+    def test_per_instance_false_inverse_restores_every_sample_on_batch(self) -> None:
+        # The shared in-range must be replicated across the whole batch on
+        # the inverse path too, not just applied to sample 0, when the
+        # inverse is applied to the full batch (no unbatch).
+        subjects = [
+            tio.Subject(
+                t1=tio.ScalarImage(torch.linspace(0, stop, 64).reshape(1, 4, 4, 4))
+            )
+            for stop in (1.0, 1000.0, 7.5, 42.0)
+        ]
+        originals = [subject.t1.data.clone() for subject in subjects]
+        batch = tio.SubjectsBatch.from_subjects(subjects)
+        transform = tio.Normalize(out_min=0.0, out_max=1.0, per_instance=False)
+        transformed = transform(batch)
+
+        restored = transformed.apply_inverse_transform()
+        for index, original in enumerate(originals):
+            torch.testing.assert_close(
+                restored.images["t1"].data[index],
+                original,
+                atol=1e-3,
+                rtol=0,
+            )
+
 
 class TestDocstring:
     def test_make_params_docstring_matches_behavior(self) -> None:

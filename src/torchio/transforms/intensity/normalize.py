@@ -314,13 +314,14 @@ class _RescaleInverse(IntensityTransform):
             if self._in_min is not None and self._in_max is not None:
                 ranges = [(self._in_min, self._in_max)] * len(data)
             elif self._in_ranges is not None and name in self._in_ranges:
-                # A list means this value still covers every sample in the
-                # batch (never sliced, or a direct single-sample call where
-                # the list already has one entry). Once SubjectsBatch.unbatch
-                # slices per-instance history down to one subject, its own
-                # entry is no longer wrapped in a list.
+                # A list means per-instance ranges, one entry per sample (or
+                # a single entry once SubjectsBatch.unbatch slices
+                # per-instance history down to one subject). A plain tuple
+                # means the range is shared across the whole batch
+                # (per_instance=False), so replicate it to match the batch
+                # size before restoring.
                 value = self._in_ranges[name]
-                ranges = value if isinstance(value, list) else [value]
+                ranges = value if isinstance(value, list) else [value] * len(data)
             else:
                 continue
 
