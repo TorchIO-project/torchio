@@ -123,6 +123,9 @@ class Normalize(IntensityTransform):
             "out_max": self._serialize_param(out_max),
         }
         # If explicit in_min/in_max are given, sample them directly.
+        # `in_range_keys` stays empty in this branch: in_min/in_max are a
+        # single batch-shared pair, not per-image keys to slice.
+        in_range_keys: list[str] = []
         if self.in_min is not None and self.in_max is not None:
             params["in_min"] = self.in_min.sample_1d()
             params["in_max"] = self.in_max.sample_1d()
@@ -132,7 +135,6 @@ class Normalize(IntensityTransform):
             # one "in_ranges" dict) so _tag_batched/_slice_params can slice
             # each image's own range out per subject, the same way
             # SequentialLabels slices its per-sample remappings.
-            in_range_keys: list[str] = []
             for name, img_batch in self._get_images(batch).items():
                 params[name] = [
                     _percentile_range(

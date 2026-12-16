@@ -368,6 +368,17 @@ class TestBatchInputRange:
                 rtol=0,
             )
 
+    def test_explicit_in_range_on_batch(self) -> None:
+        subjects = [
+            tio.Subject(t1=tio.ScalarImage(torch.rand(1, 2, 2, 2))) for _ in range(2)
+        ]
+        batch = tio.SubjectsBatch.from_subjects(subjects)
+
+        # Explicit in_min/in_max is a batch-shared pair, not a per-image
+        # percentile range, so make_params must not require in_range_keys.
+        data = tio.Normalize(in_min=0.0, in_max=1.0)(batch).images["t1"].data
+        assert data.shape == (2, 1, 2, 2, 2)
+
     def test_unbatch_then_invert_restores_each_subject(self) -> None:
         subjects = [
             tio.Subject(
