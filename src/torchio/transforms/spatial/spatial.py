@@ -2051,11 +2051,10 @@ def _batch_fill_value(
         )
         raise TypeError(msg)
 
-    # Use the first sample to compute the channel-wise fill value
-    first_tensor = img_batch.data[0]
+    # Compute per-sample, channel-wise fill values: shape (B, C)
     values = [
-        _compute_channel_pad_value(channel, default_pad_value)
-        for channel in first_tensor
+        [_compute_channel_pad_value(channel, default_pad_value) for channel in sample]
+        for sample in img_batch.data
     ]
     return torch.as_tensor(values, dtype=torch.float32)
 
@@ -2083,6 +2082,8 @@ def _prepare_fill_value(
         return fill_tensor
     if fill_tensor.ndim == 1:
         return rearrange(fill_tensor, "c -> 1 c 1 1 1")
+    if fill_tensor.ndim == 2:
+        return rearrange(fill_tensor, "b c -> b c 1 1 1")
     return fill_tensor
 
 
