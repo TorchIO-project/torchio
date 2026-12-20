@@ -116,17 +116,33 @@ class LabelsToImage(Transform):
         """
         means: dict[int, float] = {}
         stds: dict[int, float] = {}
-        for idx, label in enumerate(unique):
+        for label in unique:
             if self.ignore_background and label == 0:
                 means[label] = 0.0
                 stds[label] = 0.0
                 continue
-            if self.mean_ranges is not None and idx < len(self.mean_ranges):
-                means[label] = self.mean_ranges[idx].sample_1d()
+            if self.mean_ranges is not None:
+                if label >= len(self.mean_ranges):
+                    message = (
+                        f"Label {label} has no corresponding mean range:"
+                        f" 'mean' has {len(self.mean_ranges)} range(s), so"
+                        " labels must be in"
+                        f" [0, {len(self.mean_ranges) - 1}]."
+                    )
+                    raise ValueError(message)
+                means[label] = self.mean_ranges[label].sample_1d()
             else:
                 means[label] = self.default_mean.sample_1d()
-            if self.std_ranges is not None and idx < len(self.std_ranges):
-                stds[label] = self.std_ranges[idx].sample_1d()
+            if self.std_ranges is not None:
+                if label >= len(self.std_ranges):
+                    message = (
+                        f"Label {label} has no corresponding std range:"
+                        f" 'std' has {len(self.std_ranges)} range(s), so"
+                        " labels must be in"
+                        f" [0, {len(self.std_ranges) - 1}]."
+                    )
+                    raise ValueError(message)
+                stds[label] = self.std_ranges[label].sample_1d()
             else:
                 stds[label] = abs(self.default_std.sample_1d())
         return means, stds
