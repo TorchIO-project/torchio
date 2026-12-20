@@ -82,8 +82,11 @@ class LabelsToImage(Transform):
     def make_params(self, batch: SubjectsBatch) -> dict[str, Any]:
         """Sample per-label mean and std values (per element when batched)."""
         label_batch = self._find_label_batch(batch)
-        # Discover unique labels from the first sample.
-        unique = sorted(int(v) for v in label_batch.data[0].unique().tolist())
+        # Discover unique labels across the whole batch, not just the
+        # first sample: a label that only appears in a later element
+        # must still get a mean/std and show up in every sample's
+        # output, including the ones where it is absent.
+        unique = sorted(int(v) for v in label_batch.data.unique().tolist())
         n = self._resolve_n(batch)
         if n is None:
             means, stds = self._sample_label_values(unique)

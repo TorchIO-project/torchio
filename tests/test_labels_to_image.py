@@ -57,6 +57,28 @@ class TestLabelsToImage:
             tio.LabelsToImage(label_key="nope")(subject)
 
 
+class TestLabelsToImageUnionOfLabelsAcrossBatch:
+    def test_label_only_in_later_sample_is_not_ignored(self) -> None:
+        # Label discovery must union over the whole batch, not just the
+        # first element: label 2 only appears in the second subject.
+        labels_1 = torch.tensor([0, 1, 0, 1]).reshape(1, 2, 2, 1)
+        labels_2 = torch.tensor([0, 2, 2, 0]).reshape(1, 2, 2, 1)
+        batch = tio.SubjectsBatch.from_subjects(
+            [
+                tio.Subject(seg=tio.LabelMap(labels_1)),
+                tio.Subject(seg=tio.LabelMap(labels_2)),
+            ]
+        )
+        transform = tio.LabelsToImage(
+            label_key="seg",
+            default_mean=10,
+            default_std=0,
+        )
+        generated = transform(batch).images["image_from_labels"].data
+        assert torch.allclose(generated[0, 0], torch.full((2, 2, 1), 10.0))
+        assert torch.allclose(generated[1, 0], torch.full((2, 2, 1), 10.0))
+
+
 class TestLabelsToImagePerInstance:
     def _batch(self, batch_size: int = 5) -> tio.SubjectsBatch:
         seg = torch.zeros(1, 10, 10, 10, dtype=torch.float32)
