@@ -1532,10 +1532,20 @@ def _build_sampling_grid(
     elastic field spans the output grid, and both operations act in the
     output space.  With output voxel *x*, affine *A* and displacement *d*,
     `affine_first=True` samples the input at `A⁻¹(x + d(x))` and
-    `affine_first=False` samples it at `y + d(y)` with `y = A⁻¹(x)`,
-    matching sequential application of [`Affine`][torchio.Affine] and
-    [`ElasticDeformation`][torchio.ElasticDeformation] in each order after
-    resampling to the output grid.
+    `affine_first=False` samples it at `y + d(y)` with `y = A⁻¹(x)`.
+    This matches applying [`Affine`][torchio.Affine] and
+    [`ElasticDeformation`][torchio.ElasticDeformation] one after the other
+    in each order, with a single resampling.
+
+    The output grid only says where the input is sampled.  A voxel is
+    padded when its source location lies outside the *input*, as for
+    [`Affine`][torchio.Affine] alone, so with a target that crops the input
+    the result differs from `Resample` followed by the other transforms at
+    voxels whose intermediate location falls outside the output grid.  The
+    elastic field has no control points outside the output grid, where it
+    adds no displacement (it is zero at the border when
+    `locked_borders >= 1`; with `locked_borders=0` it tapers linearly to
+    zero over one control-point cell).
 
     Returns:
         Grid tensor with shape `(I_out, J_out, K_out, 3)` in input

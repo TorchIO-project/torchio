@@ -57,6 +57,24 @@ def _make_subject(
     )
 
 
+def _linear_ramp_subject(size: int) -> tio.Subject:
+    # A linear ramp is reproduced exactly by linear interpolation, so no
+    # interpolation error hides an ordering or boundary discrepancy.
+    i, j, k = np.meshgrid(*[np.arange(size)] * 3, indexing="ij")
+    ramp = torch.from_numpy((i + 2 * j + 3 * k).astype(np.float32))
+    return tio.Subject(t1=tio.ScalarImage(ramp[None]))
+
+
+def _interior_control_points(seed: int) -> torch.Tensor:
+    # Displacements are nonzero only in the interior, as with the default
+    # `locked_borders=2`.
+    generator = torch.Generator().manual_seed(seed)
+    control_points = 2 * torch.rand(7, 7, 7, 3, generator=generator) - 1
+    inner = torch.zeros(7, 7, 7, 1)
+    inner[2:-2, 2:-2, 2:-2] = 1
+    return control_points * inner
+
+
 class TestSpatial:
     def test_identity(self) -> None:
         subject = _make_subject()
@@ -192,6 +210,134 @@ class TestSpatial:
         error_expected = (combined.t1.data - expected.t1.data).abs().mean()
         error_other = (combined.t1.data - other.t1.data).abs().mean()
         assert error_expected < 0.25 * error_other
+
+    @pytest.mark.parametrize("affine_first", [True, False])
+    def test_affine_first_is_exact_on_linear_ramp(
+        self,
+        affine_first: bool,
+    ) -> None:
+        # Exact ordering check proposed by KassaSana in the review of
+        # PR #1536 and used here with their permission.  The image is a
+        # linear ramp, the affine is a 90 degree rotation about the image
+        # centre plus an integer translation, so the sequential references
+        # resample onto grid points and the comparison is exact.  Voxels
+        # whose interpolation support touches padding are excluded.
+        size = 23
+        subject = _linear_ramp_subject(size)
+        ones = tio.Subject(t1=tio.ScalarImage(torch.ones(1, size, size, size)))
+        control_points = _interior_control_points(seed=0)
+        affine = tio.Affine(
+            degrees=(0, 0, 90),
+            translation=(2.0, -1.0, 0.0),
+            default_pad_value=0.0,
+        )
+        elastic = tio.ElasticDeformation(
+            control_points=control_points,
+            default_pad_value=0.0,
+        )
+        orders = {
+            True: tio.Compose([affine, elastic]),
+            False: tio.Compose([elastic, affine]),
+        }
+        combined = tio.Spatial(
+            degrees=(0, 0, 90),
+            translation=(2.0, -1.0, 0.0),
+            control_points=control_points,
+            affine_first=affine_first,
+            default_pad_value=0.0,
+        )
+
+        expected = orders[affine_first](subject).t1.data
+        other = orders[not affine_first](subject).t1.data
+        actual = combined(subject).t1.data
+        support = torch.stack(
+            [
+                combined(ones).t1.data,
+                orders[True](ones).t1.data,
+                orders[False](ones).t1.data,
+            ],
+        ).amin(dim=0)
+        valid = support > 1 - 1e-4
+
+        assert valid.sum() > 1000
+        assert (actual - expected).abs()[valid].max() < 1e-3
+        # The two orders must be distinguishable on the voxels compared.
+        assert (actual - other).abs()[valid].max() > 1.0
+
+    @pytest.mark.parametrize("affine_first", [True, False])
+    def test_cropped_target_pads_by_input_bounds(
+        self,
+        affine_first: bool,
+    ) -> None:
+        # The target grid only defines where the input is sampled: a voxel
+        # is padded when its source location lies outside the *input*, not
+        # when an intermediate location lies outside the target grid.  This
+        # is how `Affine` with a cropped target already behaves, so the
+        # result is a single resampling, not `Resample` followed by the
+        # other transforms.  The target is a 11^3 crop of a 23^3 input and
+        # the rotation moves many voxels' source locations off the target
+        # grid.  Expected values come from an independent pull-back in
+        # numpy, with an exact linear ramp as input.
+        size, crop, offset = 23, 11, 6
+        pad = -100.0
+        subject = _linear_ramp_subject(size)
+        control_points = _interior_control_points(seed=1)
+        target_affine = np.eye(4)
+        target_affine[:3, 3] = offset
+        translation = np.array([14.0, 2.0, 0.0])
+        output = (
+            tio.Spatial(
+                target=((crop, crop, crop), target_affine),
+                control_points=control_points,
+                affine_first=affine_first,
+                degrees=(0, 0, 90),
+                translation=tuple(translation),
+                center="origin",
+                default_pad_value=pad,
+            )(subject)
+            .t1.data[0]
+            .numpy()
+        )
+
+        # Source location, in input voxels, of every output voxel.
+        nodes = np.stack(np.meshgrid(*[np.arange(crop)] * 3, indexing="ij"), -1)
+        world = nodes + offset
+        lattice = np.linspace(0, crop - 1, 7)
+        weights = np.stack(
+            [np.interp(np.arange(crop), lattice, np.eye(7)[n]) for n in range(7)],
+            axis=1,
+        )
+        field = np.einsum(
+            "ai,bj,ck,ijkd->abcd",
+            weights,
+            weights,
+            weights,
+            control_points.numpy(),
+        )
+        rotation_inverse = np.array([[0.0, 1, 0], [-1, 0, 0], [0, 0, 1]])
+        if affine_first:
+            # Elastic displacement is read at the output voxel.
+            source = (world + field - translation) @ rotation_inverse.T
+        else:
+            # Elastic first: the displacement is read at the location the
+            # inverse affine maps to, which is outside the field's grid for
+            # the rim voxels selected below, so it contributes nothing.
+            source = (world - translation) @ rotation_inverse.T
+        in_target = source - offset
+        outside_target = ((in_target < -0.01) | (in_target > crop - 1 + 0.01)).any(-1)
+        # One voxel of margin keeps interpolation support off the input edge.
+        inside_input = ((source >= 1) & (source <= size - 2)).all(-1)
+        beyond_input = ((source < -1) | (source > size)).any(-1)
+
+        rim = outside_target & inside_input
+        padded = outside_target & beyond_input
+        # Both classes must be populated, otherwise the assertions are vacuous.
+        assert rim.sum() > 100
+        assert padded.sum() > 100
+        expected_rim = source[rim] @ np.array([1.0, 2.0, 3.0])
+        np.testing.assert_allclose(output[rim], expected_rim, atol=1e-3)
+        assert (output[rim] != pad).all()
+        assert (output[padded] == pad).all()
 
     def test_2d_suppresses_out_of_plane(self) -> None:
         data = torch.rand(1, 8, 8, 1)
