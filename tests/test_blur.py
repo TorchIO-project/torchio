@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import numpy as np
 import torch
 
 import torchio as tio
@@ -62,6 +63,20 @@ class TestBlurPerInstance:
         result = tio.Blur(std=(1.0, 4.0), per_instance=False)(batch)
         data = result.t1.data
         torch.testing.assert_close(data[0], data[1])
+
+    def test_shared_std_uses_each_subjects_spacing(self) -> None:
+        data = torch.zeros(1, 9, 9, 9)
+        data[0, 4, 4, 4] = 1
+        subjects = [
+            tio.Subject(t1=tio.ScalarImage(data.clone(), affine=affine))
+            for affine in (np.eye(4), np.diag([2.0, 1.0, 0.5, 1.0]))
+        ]
+        blur = tio.Blur(std=1.0, per_instance=False)
+        expected = torch.stack([blur(subject).t1.data for subject in subjects])
+
+        result = blur(tio.SubjectsBatch.from_subjects(subjects))
+
+        torch.testing.assert_close(result.t1.data, expected)
 
     def test_single_subject_keeps_scalar_params(self) -> None:
         subject = tio.Subject(t1=tio.ScalarImage(torch.rand(1, 8, 8, 8)))
