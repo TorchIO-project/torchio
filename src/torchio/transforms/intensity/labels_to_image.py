@@ -122,7 +122,7 @@ class LabelsToImage(Transform):
                 stds[label] = 0.0
                 continue
             if self.mean_ranges is not None:
-                if label >= len(self.mean_ranges):
+                if not 0 <= label < len(self.mean_ranges):
                     message = (
                         f"Label {label} has no corresponding mean range:"
                         f" 'mean' has {len(self.mean_ranges)} range(s), so"
@@ -134,7 +134,7 @@ class LabelsToImage(Transform):
             else:
                 means[label] = self.default_mean.sample_1d()
             if self.std_ranges is not None:
-                if label >= len(self.std_ranges):
+                if not 0 <= label < len(self.std_ranges):
                     message = (
                         f"Label {label} has no corresponding std range:"
                         f" 'std' has {len(self.std_ranges)} range(s), so"

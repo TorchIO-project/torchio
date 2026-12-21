@@ -90,6 +90,21 @@ class TestLabelsToImageMatchByValue:
         with pytest.raises(ValueError, match="Label 2 has no corresponding mean"):
             transform(subject)
 
+    def test_negative_label_raises_instead_of_wrapping(self) -> None:
+        # A negative label must not silently pick up mean_ranges[-1]
+        # through Python's negative-indexing, nor should it be allowed
+        # to slip past the "label has no range" check that only looked
+        # at the upper bound.
+        seg = torch.zeros(1, 4, 4, 1, dtype=torch.float32)
+        seg[0, 0, 0, 0] = -1
+        subject = tio.Subject(seg=tio.LabelMap(seg))
+        transform = tio.LabelsToImage(
+            label_key="seg",
+            mean=[(10, 10), (20, 20), (30, 30)],
+        )
+        with pytest.raises(ValueError, match="Label -1 has no corresponding mean"):
+            transform(subject)
+
 
 class TestLabelsToImagePerInstance:
     def _batch(self, batch_size: int = 5) -> tio.SubjectsBatch:
