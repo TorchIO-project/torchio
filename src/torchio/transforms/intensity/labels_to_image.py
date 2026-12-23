@@ -39,12 +39,18 @@ class LabelsToImage(Transform):
         label_key: Name of the label map to use.  If `None`, the
             first `LabelMap` found is used.
         image_key: Name for the generated `ScalarImage`.
-        mean: Per-label mean ranges.  If `None`, each label gets a
-            mean sampled from *default_mean*.
-        std: Per-label std ranges.  If `None`, each label gets a
-            std sampled from *default_std*.
-        default_mean: Fallback range for label means.
-        default_std: Fallback range for label stds.
+        mean: Per-label mean ranges, indexed by label value. If a
+            label has no matching range, a `ValueError` is raised.
+            If `None`, every label gets a mean sampled from
+            *default_mean* instead.
+        std: Per-label std ranges, indexed by label value. If a
+            label has no matching range, a `ValueError` is raised.
+            If `None`, every label gets a std sampled from
+            *default_std* instead.
+        default_mean: Range for label means, used only when *mean*
+            is `None`. Does not apply to labels missing from *mean*.
+        default_std: Range for label stds, used only when *std* is
+            `None`. Does not apply to labels missing from *std*.
         ignore_background: If `True`, label 0 is left as zero.
         **kwargs: See [`Transform`][torchio.Transform].
 
