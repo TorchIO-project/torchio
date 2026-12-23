@@ -57,6 +57,55 @@ class TestLabelsToImage:
             tio.LabelsToImage(label_key="nope")(subject)
 
 
+class TestLabelsToImageMatchByValue:
+    def _subject_missing_label_one(self) -> tio.Subject:
+        # Labels present: {0, 2}. Label 1 never appears, so a
+        # position-based match would shift label 2 onto the range
+        # meant for label 1.
+        seg = torch.zeros(1, 10, 10, 10, dtype=torch.float32)
+        seg[0, 6:9, 6:9, 6:9] = 2
+        return tio.Subject(seg=tio.LabelMap(seg))
+
+    def test_ranges_matched_by_label_value(self) -> None:
+        subject = self._subject_missing_label_one()
+        transform = tio.LabelsToImage(
+            label_key="seg",
+            image_key="img",
+            mean=[(10, 10), (20, 20), (30, 30)],
+            std=[(0, 0), (0, 0), (0, 0)],
+        )
+        result = transform(subject)
+        params = result.applied_transforms[-1].params
+        assert params["means"][0] == pytest.approx(10)
+        # Must come from mean_ranges[2], not mean_ranges[1] (position 1
+        # in the sorted unique-label list).
+        assert params["means"][2] == pytest.approx(30)
+
+    def test_label_without_matching_range_raises(self) -> None:
+        subject = self._subject_missing_label_one()
+        transform = tio.LabelsToImage(
+            label_key="seg",
+            mean=[(10, 10)],
+        )
+        with pytest.raises(ValueError, match="Label 2 has no corresponding mean"):
+            transform(subject)
+
+    def test_negative_label_raises_instead_of_wrapping(self) -> None:
+        # A negative label must not silently pick up mean_ranges[-1]
+        # through Python's negative-indexing, nor should it be allowed
+        # to slip past the "label has no range" check that only looked
+        # at the upper bound.
+        seg = torch.zeros(1, 4, 4, 1, dtype=torch.float32)
+        seg[0, 0, 0, 0] = -1
+        subject = tio.Subject(seg=tio.LabelMap(seg))
+        transform = tio.LabelsToImage(
+            label_key="seg",
+            mean=[(10, 10), (20, 20), (30, 30)],
+        )
+        with pytest.raises(ValueError, match="Label -1 has no corresponding mean"):
+            transform(subject)
+
+
 class TestLabelsToImagePerInstance:
     def _batch(self, batch_size: int = 5) -> tio.SubjectsBatch:
         seg = torch.zeros(1, 10, 10, 10, dtype=torch.float32)
