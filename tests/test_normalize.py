@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import numpy as np
 import pytest
 import torch
@@ -329,3 +331,172 @@ class TestNormalizePerInstance:
         result = transform(batch)
         restored = result.apply_inverse_transform()
         torch.testing.assert_close(restored.t1.data, original, atol=1e-3, rtol=0)
+
+
+class TestBatchInputRange:
+    def test_input_range_is_computed_per_sample(self) -> None:
+        narrow = tio.Subject(
+            t1=tio.ScalarImage(torch.linspace(0, 1, 64).reshape(1, 4, 4, 4))
+        )
+        wide = tio.Subject(
+            t1=tio.ScalarImage(torch.linspace(0, 1000, 64).reshape(1, 4, 4, 4))
+        )
+        batch = tio.SubjectsBatch.from_subjects([narrow, wide])
+
+        data = tio.Normalize(out_min=0.0, out_max=1.0)(batch).images["t1"].data
+
+        # Clamping the wide sample to the narrow sample's range would collapse
+        # its 64 distinct values down to 2.
+        for index in range(len(data)):
+            assert data[index].unique().numel() == 64
+            assert data[index].min().item() == pytest.approx(0.0, abs=1e-5)
+            assert data[index].max().item() == pytest.approx(1.0, abs=1e-5)
+
+    def test_batch_matches_subject_by_subject(self) -> None:
+        subjects = [
+            tio.Subject(
+                t1=tio.ScalarImage(torch.linspace(0, stop, 64).reshape(1, 4, 4, 4))
+            )
+            for stop in (1.0, 1000.0, 7.5)
+        ]
+        transform = tio.Normalize(out_min=0.0, out_max=1.0)
+        batched = transform(tio.SubjectsBatch.from_subjects(subjects))
+
+        for index, subject in enumerate(subjects):
+            torch.testing.assert_close(
+                batched.images["t1"].data[index],
+                transform(subject).t1.data,
+                atol=1e-5,
+                rtol=0,
+            )
+
+    def test_explicit_in_range_on_batch(self) -> None:
+        subjects = [
+            tio.Subject(t1=tio.ScalarImage(torch.rand(1, 2, 2, 2))) for _ in range(2)
+        ]
+        batch = tio.SubjectsBatch.from_subjects(subjects)
+
+        # Explicit in_min/in_max is a batch-shared pair, not a per-image
+        # percentile range, so make_params must not require in_range_keys.
+        data = tio.Normalize(in_min=0.0, in_max=1.0)(batch).images["t1"].data
+        assert data.shape == (2, 1, 2, 2, 2)
+
+    def test_unbatch_then_invert_restores_each_subject(self) -> None:
+        subjects = [
+            tio.Subject(
+                t1=tio.ScalarImage(torch.linspace(0, stop, 64).reshape(1, 4, 4, 4))
+            )
+            for stop in (1.0, 1000.0, 7.5)
+        ]
+        originals = [subject.t1.data.clone() for subject in subjects]
+        batch = tio.SubjectsBatch.from_subjects(subjects)
+        transformed = tio.Normalize(out_min=0.0, out_max=1.0)(batch)
+
+        for index, original in enumerate(originals):
+            restored = transformed.unbatch()[index].apply_inverse_transform()
+            torch.testing.assert_close(
+                restored.t1.data,
+                original,
+                atol=1e-4,
+                rtol=0,
+            )
+
+    def test_image_named_like_control_param_does_not_collide(self) -> None:
+        # An image literally named "in_min" must not overwrite the
+        # control parameter of the same name: per-image ranges are kept
+        # under a reserved "_in_ranges" key, not as top-level dict keys.
+        subject = tio.Subject(
+            in_min=tio.ScalarImage(torch.linspace(0, 1, 64).reshape(1, 4, 4, 4)),
+        )
+        transform = tio.Normalize(out_min=0.0, out_max=1.0)
+        result = transform(subject)
+        params = result.applied_transforms[-1].params
+        assert "in_min" not in params
+        assert params["_in_ranges"]["in_min"] == pytest.approx((0.0, 1.0))
+        data = result.in_min.data
+        assert data.min().item() == pytest.approx(0.0, abs=1e-5)
+        assert data.max().item() == pytest.approx(1.0, abs=1e-5)
+
+    def test_per_instance_false_pools_shared_range_on_unbatch(self) -> None:
+        # With per_instance=False, the data-driven input range stays
+        # shared across the batch. Unbatching must not leave a
+        # batch_size-length list in a single subject's history.
+        subjects = [
+            tio.Subject(
+                t1=tio.ScalarImage(torch.linspace(0, stop, 64).reshape(1, 4, 4, 4))
+            )
+            for stop in (1.0, 1000.0, 7.5)
+        ]
+        originals = [subject.t1.data.clone() for subject in subjects]
+        batch = tio.SubjectsBatch.from_subjects(subjects)
+        transform = tio.Normalize(out_min=0.0, out_max=1.0, per_instance=False)
+        transformed = transform(batch)
+
+        params = transformed.applied_transforms[-1].params
+        assert "_batched_keys" not in params
+        assert isinstance(params["_in_ranges"]["t1"], tuple)
+
+        for index, original in enumerate(originals):
+            restored = transformed.unbatch()[index].apply_inverse_transform()
+            # The shared range doesn't cover every sample, so the
+            # round-trip isn't exact, but it must not crash or use a
+            # mismatched (B,) list of ranges on a single subject.
+            assert restored.t1.data.shape == original.shape
+
+    def test_per_instance_false_inverse_restores_every_sample_on_batch(self) -> None:
+        # The shared in-range must be replicated across the whole batch on
+        # the inverse path too, not just applied to sample 0, when the
+        # inverse is applied to the full batch (no unbatch).
+        subjects = [
+            tio.Subject(
+                t1=tio.ScalarImage(torch.linspace(0, stop, 64).reshape(1, 4, 4, 4))
+            )
+            for stop in (1.0, 1000.0, 7.5, 42.0)
+        ]
+        originals = [subject.t1.data.clone() for subject in subjects]
+        batch = tio.SubjectsBatch.from_subjects(subjects)
+        transform = tio.Normalize(out_min=0.0, out_max=1.0, per_instance=False)
+        transformed = transform(batch)
+
+        restored = transformed.apply_inverse_transform()
+        for index, original in enumerate(originals):
+            torch.testing.assert_close(
+                restored.images["t1"].data[index],
+                original,
+                atol=1e-3,
+                rtol=0,
+            )
+
+    def test_inverse_with_history_from_json(self) -> None:
+        # JSON has no tuples, so one shared pair comes back as a list. It must
+        # not be taken for a list with one pair per sample.
+        subject = _make_subject()
+        original = subject.t1.data.clone()
+        result = tio.Normalize()(subject)
+        step = result.applied_transforms[-1]
+        step.params = json.loads(json.dumps(step.params))
+        restored = result.apply_inverse_transform()
+        torch.testing.assert_close(restored.t1.data, original, atol=1e-3, rtol=0)
+
+    def test_masking_function_always_gets_one_image(self) -> None:
+        # The shape must be (C, I, J, K) for a subject and for a batch.
+        shapes = []
+
+        def above_mean(tensor: torch.Tensor) -> torch.Tensor:
+            shapes.append(tuple(tensor.shape))
+            return tensor > tensor.mean()
+
+        subject = _make_subject()
+        batch = tio.SubjectsBatch.from_subjects([subject, subject])
+        tio.Normalize(masking_method=above_mean)(subject)
+        tio.Normalize(masking_method=above_mean)(batch)
+        tio.Normalize(masking_method=above_mean, per_instance=False)(batch)
+        assert set(shapes) == {(1, 10, 10, 10)}
+
+
+class TestDocstring:
+    def test_make_params_docstring_matches_behavior(self) -> None:
+        doc = tio.Normalize.make_params.__doc__
+        assert doc is not None
+        assert "_in_ranges" in doc
+        assert "in_ranges" not in doc.replace("_in_ranges", "")
