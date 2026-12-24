@@ -452,9 +452,16 @@ class Spatial(SpatialTransform):
         first_shape = _get_spatial_shape(first_batch)
         first_affine = first_batch.affines[0]
 
+        original_spaces = {
+            name: _serialize_space(
+                (_get_spatial_shape(img_batch), img_batch.affines[0])
+            )
+            for name, img_batch in images.items()
+        }
+
         params: dict[str, Any] = {
             "selected_images": list(images.keys()),
-            "original": _serialize_space((first_shape, first_affine)),
+            "original": original_spaces,
             "affine_first": self.affine_first,
             "image_interpolation": self.image_interpolation,
             "label_interpolation": self.label_interpolation,
@@ -485,6 +492,17 @@ class Spatial(SpatialTransform):
             params["max_displacement"] = (
                 list(max_displacement) if max_displacement else None
             )
+            # The sampled transform is shared, but a batch's subjects can
+            # still have different original affines (per-instance
+            # sampling only controls the *applied* geometry). Record one
+            # original space per subject so undo returns each one to its
+            # own grid, not just the first subject's.
+            if batch.batch_size > 1:
+                params["original"] = _serialize_per_subject_originals(
+                    images, batch.batch_size
+                )
+                params["_batch_size"] = batch.batch_size
+                params["_batched_keys"] = ["original"]
             return params
 
         keep = self._keep_mask(batch, n)
@@ -503,12 +521,16 @@ class Spatial(SpatialTransform):
         params["affine_matrix"] = affine_list
         params["control_points"] = control_points_list
         params["max_displacement"] = displacement_list
+        # One per-image-name dict per subject, so undoing a batched Resample
+        # can put each subject's own image back on its own original grid,
+        # not just the first subject's (see _apply_spatial_to_batch).
+        params["original"] = _serialize_per_subject_originals(images, n)
         self._tag_batched(
             params,
             batch,
             n,
             keep,
-            ["affine_matrix", "control_points", "max_displacement"],
+            ["affine_matrix", "control_points", "max_displacement", "original"],
         )
         return params
 
@@ -629,13 +651,14 @@ class Spatial(SpatialTransform):
         Returns:
             A `_SpatialInverse` that resamples back to the original grid.
         """
-        original_space = _deserialize_space(params["original"])
-        if original_space is None:
-            msg = "Spatial inverse needs the original output space"
-            raise RuntimeError(msg)
+        target = _resolve_inverse_target(params["original"])
 
         common: dict[str, Any] = {
-            "target": original_space,
+            # Each image returns to its own original space, not a single
+            # shared one: a subject's images can have different shapes
+            # and affines (e.g. CT and PET), so undoing a shared-target
+            # Resample must not put every image back on the same grid.
+            "target": target,
             "affine_first": not params["affine_first"],
             "image_interpolation": params["image_interpolation"],
             "label_interpolation": params["label_interpolation"],
@@ -687,7 +710,11 @@ class _SpatialInverse(SpatialTransform):
     def __init__(
         self,
         *,
-        target: TypeTargetSpace,
+        target: (
+            TypeTargetSpace
+            | dict[str, TypeTargetSpace]
+            | list[dict[str, TypeTargetSpace]]
+        ),
         affine_matrix: npt.ArrayLike | None,
         control_points: TypeControlPoints | None,
         affine_first: bool,
@@ -1013,9 +1040,9 @@ def _build_grid_per_sample_checked(
     per_sample: _PerSampleGrids,
     first_img_batch: ImagesBatch,
     input_shape: TypeThreeInts,
-    input_affine: AffineMatrix,
+    input_affine: AffineMatrix | list[AffineMatrix],
     output_shape: TypeThreeInts,
-    output_affine: AffineMatrix,
+    output_affine: AffineMatrix | list[AffineMatrix],
     affine_first: bool,
 ) -> Tensor:
     """Build per-element sampling grids after validating the batch size.
@@ -1025,9 +1052,10 @@ def _build_grid_per_sample_checked(
         first_img_batch: First selected image batch (provides device and
             batch size).
         input_shape: Spatial shape of the input grid.
-        input_affine: Affine of the input grid.
+        input_affine: Affine of the input grid, shared or one per element.
         output_shape: Spatial shape of the output grid.
-        output_affine: Affine of the output grid.
+        output_affine: Affine of the output grid, shared or one per
+            element.
         affine_first: Whether the affine is applied before the elastic
             displacement.
 
@@ -1038,18 +1066,24 @@ def _build_grid_per_sample_checked(
         RuntimeError: If the number of recorded elements does not match
             the batch size.
     """
-    if len(per_sample.affine_matrices) != first_img_batch.batch_size:
+    n = len(per_sample.affine_matrices)
+    if n != first_img_batch.batch_size:
         msg = (
             "Per-instance spatial parameters were recorded for"
-            f" {len(per_sample.affine_matrices)} elements but the batch"
-            f" has {first_img_batch.batch_size}"
+            f" {n} elements but the batch has {first_img_batch.batch_size}"
         )
         raise RuntimeError(msg)
+    input_affines = (
+        input_affine if isinstance(input_affine, list) else [input_affine] * n
+    )
+    output_affines = (
+        output_affine if isinstance(output_affine, list) else [output_affine] * n
+    )
     return _build_per_sample_grids(
         input_shape=input_shape,
-        input_affine=input_affine,
+        input_affines=input_affines,
         output_shape=output_shape,
-        output_affine=output_affine,
+        output_affines=output_affines,
         affine_matrices=per_sample.affine_matrices,
         control_points_list=per_sample.control_points,
         max_displacements=per_sample.max_displacements,
@@ -1080,24 +1114,30 @@ def _restore_spatial_output_affines(
     *,
     original_data: Tensor,
     original_affines: list[AffineMatrix],
-    output_affine: AffineMatrix,
+    output_affine: AffineMatrix | list[AffineMatrix],
     passthrough: list[int],
 ) -> None:
     """Set the output affines and restore no-op (passthrough) elements.
 
-    Every resampled element adopts *output_affine*. Passthrough elements
-    (no geometry, no target) instead keep their original data and affine
-    so that per-element gating is an exact no-op for them, undoing the
-    tiny perturbation introduced by the float32 identity resample.
+    Every resampled element adopts *output_affine*, or its own entry when
+    a per-subject list is given (e.g. undoing a batch whose subjects each
+    return to their own original space). Passthrough elements (no
+    geometry, no target) instead keep their original data and affine so
+    that per-element gating is an exact no-op for them, undoing the tiny
+    perturbation introduced by the float32 identity resample.
 
     Args:
         img_batch: The image batch whose data/affines are updated in place.
         original_data: The input data, before resampling.
         original_affines: The input affines, before resampling.
-        output_affine: The affine shared by every resampled element.
+        output_affine: The affine shared by every resampled element, or
+            one affine per element.
         passthrough: Indices of elements to restore exactly.
     """
-    new_affines = [output_affine.clone() for _ in img_batch.affines]
+    if isinstance(output_affine, list):
+        new_affines = [affine.clone() for affine in output_affine]
+    else:
+        new_affines = [output_affine.clone() for _ in img_batch.affines]
     if passthrough:
         data = img_batch.data
         for index in passthrough:
@@ -1107,11 +1147,203 @@ def _restore_spatial_output_affines(
     img_batch.affines[:] = new_affines
 
 
+def _resolve_image_targets(
+    target_space: (
+        TypeTargetSpace
+        | dict[str, TypeTargetSpace]
+        | list[dict[str, TypeTargetSpace]]
+        | None
+    ),
+    name: str,
+    n: int,
+) -> list[TypeTargetSpace | None]:
+    """Per-element targets for one image, from the batch-level target space.
+
+    Args:
+        target_space: The target space(s) passed to
+            `_apply_spatial_to_batch`.
+        name: Name of the image these targets are for.
+        n: Number of elements in the batch.
+
+    Returns:
+        One target (or ``None``) per batch element.
+    """
+    if isinstance(target_space, list):
+        # One target per subject (history replay for a batch): each
+        # subject's own image returns to its own original space.
+        return [mapping.get(name) for mapping in target_space]
+    if isinstance(target_space, dict):
+        return [target_space.get(name)] * n
+    return [target_space] * n
+
+
+def _build_shared_image_grid(
+    *,
+    input_shape: TypeThreeInts,
+    input_affine: AffineMatrix,
+    image_targets: list[TypeTargetSpace | None],
+    affine_matrix: np.ndarray | None,
+    control_points: Tensor | None,
+    max_displacement: tuple[float, float, float] | None,
+    affine_first: bool,
+    device: torch.device,
+    grids: dict[
+        tuple[TypeThreeInts, bytes, TypeThreeInts, bytes, torch.device], Tensor
+    ],
+) -> tuple[Tensor, AffineMatrix]:
+    """Build (or reuse) one sampling grid shared by every element of an image.
+
+    Used when every element of the image shares an input space and a
+    target, so a single grid built from the first element's geometry
+    applies to the whole batch.
+
+    Args:
+        input_shape: Spatial shape shared by every element.
+        input_affine: Affine shared by every element.
+        image_targets: Per-element targets; only the first is used.
+        affine_matrix: Random affine matrix, or ``None``.
+        control_points: Random elastic control points, or ``None``.
+        max_displacement: Maximum elastic displacement, or ``None``.
+        affine_first: Whether the affine is applied before the elastic
+            displacement.
+        device: Device to build the grid on.
+        grids: Cache of the most recently built shared grid, keyed by
+            input/output geometry. Updated in place to hold only the
+            grid this call returns.
+
+    Returns:
+        The sampling grid, and the output affine used to build it.
+    """
+    image_target = image_targets[0]
+    output_shape = image_target[0] if image_target is not None else input_shape
+    output_affine = image_target[1] if image_target is not None else input_affine
+    # Most subjects share one space, so reuse the last grid if it fits.
+    # Keep only that one: it is as large as three images. The key must
+    # include the output target too: after history replay (undoing a
+    # shared-target Resample) each image returns to its own original
+    # space, so two images can share an input space while needing
+    # different grids.
+    key = (
+        input_shape,
+        input_affine.numpy().tobytes(),
+        output_shape,
+        output_affine.numpy().tobytes(),
+        device,
+    )
+    if key in grids:
+        grid = grids[key]
+    else:
+        grid = _build_sampling_grid(
+            input_shape=input_shape,
+            input_affine=input_affine,
+            output_shape=output_shape,
+            output_affine=output_affine,
+            affine_matrix=affine_matrix,
+            control_points=control_points,
+            max_displacement=max_displacement,
+            affine_first=affine_first,
+            device=device,
+        )
+    grids.clear()
+    grids[key] = grid
+    return grid, output_affine
+
+
+def _build_per_subject_image_grid(
+    *,
+    name: str,
+    input_shape: TypeThreeInts,
+    input_affines: list[AffineMatrix],
+    image_targets: list[TypeTargetSpace | None],
+    affine_matrix: np.ndarray | None,
+    control_points: Tensor | None,
+    max_displacement: tuple[float, float, float] | None,
+    affine_first: bool,
+    device: torch.device,
+    per_sample: _PerSampleGrids | None,
+) -> tuple[Tensor, list[AffineMatrix]]:
+    """Build one sampling grid per element of an image.
+
+    Used when a single shared grid cannot be reused: an existing
+    per-element geometry (random augmentation), a per-subject target, or
+    elements that do not share an input space.
+
+    Args:
+        name: Name of the image, for the per-instance count-mismatch
+            error message.
+        input_shape: Spatial shape shared by every element.
+        input_affines: Affine of each element.
+        image_targets: Per-element targets.
+        affine_matrix: Random affine matrix, or ``None``, shared across
+            elements unless *per_sample* is given.
+        control_points: Random elastic control points, or ``None``,
+            shared across elements unless *per_sample* is given.
+        max_displacement: Maximum elastic displacement, or ``None``,
+            shared across elements unless *per_sample* is given.
+        affine_first: Whether the affine is applied before the elastic
+            displacement.
+        device: Device to build the grid on.
+        per_sample: Per-element geometry recorded at sampling time, or
+            ``None`` to reuse the same (shared) geometry for every
+            element.
+
+    Returns:
+        The stacked per-element sampling grid, and the output affine of
+        each element.
+
+    Raises:
+        RuntimeError: If *per_sample* was recorded for a different
+            number of elements than this image has.
+    """
+    first_target = next(
+        (target for target in image_targets if target is not None),
+        None,
+    )
+    output_shape = first_target[0] if first_target is not None else input_shape
+    output_affines = [
+        target[1] if target is not None else input_affines[index]
+        for index, target in enumerate(image_targets)
+    ]
+    if per_sample is not None:
+        n = len(per_sample.affine_matrices)
+        if n != len(input_affines):
+            msg = (
+                "Per-instance spatial parameters were recorded for"
+                f" {n} elements but image {name!r} has {len(input_affines)}"
+            )
+            raise RuntimeError(msg)
+        affine_matrices = per_sample.affine_matrices
+        control_points_list = per_sample.control_points
+        max_displacements = per_sample.max_displacements
+    else:
+        n = len(input_affines)
+        affine_matrices = [affine_matrix] * n
+        control_points_list = [control_points] * n
+        max_displacements = [max_displacement] * n
+    grid = _build_per_sample_grids(
+        input_shape=input_shape,
+        input_affines=input_affines,
+        output_shape=output_shape,
+        output_affines=output_affines,
+        affine_matrices=affine_matrices,
+        control_points_list=control_points_list,
+        max_displacements=max_displacements,
+        affine_first=affine_first,
+        device=device,
+    )
+    return grid, output_affines
+
+
 def _apply_spatial_to_batch(
     *,
     batch: SubjectsBatch,
     image_names: list[str],
-    target_space: TypeTargetSpace | None,
+    target_space: (
+        TypeTargetSpace
+        | dict[str, TypeTargetSpace]
+        | list[dict[str, TypeTargetSpace]]
+        | None
+    ),
     affine_matrix: np.ndarray | None,
     control_points: Tensor | None,
     max_displacement: tuple[float, float, float] | None,
@@ -1135,35 +1367,6 @@ def _apply_spatial_to_batch(
     if not image_names:
         return
 
-    first_img_batch = batch.images[image_names[0]]
-    input_shape = _get_spatial_shape(first_img_batch)
-    input_affine = first_img_batch.affines[0]
-    output_shape = target_space[0] if target_space is not None else input_shape
-    output_affine = target_space[1] if target_space is not None else input_affine
-
-    if per_sample is None:
-        grid = _build_sampling_grid(
-            input_shape=input_shape,
-            input_affine=input_affine,
-            output_shape=output_shape,
-            output_affine=output_affine,
-            affine_matrix=affine_matrix,
-            control_points=control_points,
-            max_displacement=max_displacement,
-            affine_first=affine_first,
-            device=first_img_batch.data.device,
-        )
-    else:
-        grid = _build_grid_per_sample_checked(
-            per_sample=per_sample,
-            first_img_batch=first_img_batch,
-            input_shape=input_shape,
-            input_affine=input_affine,
-            output_shape=output_shape,
-            output_affine=output_affine,
-            affine_first=affine_first,
-        )
-
     # Elements with no geometry and no target resampling must be exact
     # no-ops, but the batched per-sample resample computes through an
     # identity grid in float32, so restore those rows afterwards.
@@ -1173,13 +1376,66 @@ def _apply_spatial_to_batch(
         else []
     )
 
+    # Read the input spaces before the loop, which replaces the affines: an
+    # image from `LabelsToImage` shares its list of affines with the labels.
+    # Every subject's own affine is kept (not just the first one): subjects
+    # batched together always share a shape, but not necessarily a spacing
+    # or origin, and reusing the first subject's affine for everyone would
+    # silently resample the rest onto the wrong grid.
+    input_spaces = {
+        name: (_get_spatial_shape(batch.images[name]), list(batch.images[name].affines))
+        for name in image_names
+    }
+    grids: dict[
+        tuple[TypeThreeInts, bytes, TypeThreeInts, bytes, torch.device], Tensor
+    ] = {}
     for name in image_names:
+        img_batch = batch.images[name]
+        input_shape, input_affines = input_spaces[name]
+        reference_affine = input_affines[0]
+        shared_input_space = all(
+            torch.allclose(affine.data, reference_affine.data, rtol=1e-6, atol=1e-6)
+            for affine in input_affines[1:]
+        )
+        image_targets = _resolve_image_targets(target_space, name, len(input_affines))
+        needs_per_subject_grid = (
+            per_sample is not None
+            or isinstance(target_space, list)
+            or not shared_input_space
+        )
+
+        if needs_per_subject_grid:
+            grid, output_affine = _build_per_subject_image_grid(
+                name=name,
+                input_shape=input_shape,
+                input_affines=input_affines,
+                image_targets=image_targets,
+                affine_matrix=affine_matrix,
+                control_points=control_points,
+                max_displacement=max_displacement,
+                affine_first=affine_first,
+                device=img_batch.data.device,
+                per_sample=per_sample,
+            )
+        else:
+            grid, output_affine = _build_shared_image_grid(
+                input_shape=input_shape,
+                input_affine=reference_affine,
+                image_targets=image_targets,
+                affine_matrix=affine_matrix,
+                control_points=control_points,
+                max_displacement=max_displacement,
+                affine_first=affine_first,
+                device=img_batch.data.device,
+                grids=grids,
+            )
+
         _resample_image_batch(
-            batch.images[name],
+            img_batch,
             grid=grid,
-            per_sample=per_sample,
+            grid_is_per_sample=needs_per_subject_grid,
             input_shape=input_shape,
-            input_affine=input_affine,
+            input_affine=reference_affine,
             output_affine=output_affine,
             image_interpolation=image_interpolation,
             label_interpolation=label_interpolation,
@@ -1195,10 +1451,10 @@ def _resample_image_batch(
     img_batch: ImagesBatch,
     *,
     grid: Tensor,
-    per_sample: _PerSampleGrids | None,
+    grid_is_per_sample: bool,
     input_shape: TypeThreeInts,
     input_affine: AffineMatrix,
-    output_affine: AffineMatrix,
+    output_affine: AffineMatrix | list[AffineMatrix],
     image_interpolation: TypeImageInterpolation,
     label_interpolation: TypeLabelInterpolation,
     one_hot_label_interpolation: TypeImageInterpolation = "linear",
@@ -1212,10 +1468,14 @@ def _resample_image_batch(
     Args:
         img_batch: The image batch to resample in place.
         grid: The shared or per-sample sampling grid.
-        per_sample: Per-element geometry, or ``None`` for the shared grid.
+        grid_is_per_sample: Whether *grid* has a leading per-element batch
+            dimension (one grid per subject) rather than a single shared
+            grid.
         input_shape: Spatial shape of the input volume.
         input_affine: Affine of the input volume.
-        output_affine: Affine shared by every resampled element.
+        output_affine: Affine shared by every resampled element, or one
+            affine per element (e.g. undoing a batch whose subjects each
+            return to their own original space).
         image_interpolation: Interpolation mode for scalar images.
         label_interpolation: Interpolation mode for label maps.
         one_hot_label_interpolation: Per-channel interpolation used by the
@@ -1233,16 +1493,22 @@ def _resample_image_batch(
         image_interpolation=image_interpolation,
         label_interpolation=label_interpolation,
     )
+    # Antialiasing blurs the whole batched tensor at once with one sigma, so
+    # a per-subject output affine uses a representative (first) affine; this
+    # is an approximation when subjects do not share a space.
+    antialias_output_affine = (
+        output_affine[0] if isinstance(output_affine, list) else output_affine
+    )
     if is_label and interpolation == LABEL_INTERPOLATION:
         img_batch.data = _resample_label_partial_volume(
             img_batch.data,
             grid,
             input_shape=input_shape,
             input_affine=input_affine,
-            output_affine=output_affine,
+            output_affine=antialias_output_affine,
             antialias=antialias,
             one_hot_label_interpolation=one_hot_label_interpolation,
-            per_sample=per_sample is not None,
+            per_sample=grid_is_per_sample,
             default_pad_label=float(default_pad_label),
         )
     else:
@@ -1254,8 +1520,8 @@ def _resample_image_batch(
         data = img_batch.data
         # Antialias: blur ScalarImages before downsampling.
         if antialias and not is_label:
-            data = _antialias_batch(data, input_affine, output_affine)
-        sampler = _sample_batch if per_sample is None else _sample_batch_per_sample
+            data = _antialias_batch(data, input_affine, antialias_output_affine)
+        sampler = _sample_batch_per_sample if grid_is_per_sample else _sample_batch
         img_batch.data = sampler(
             data,
             grid,
@@ -1881,9 +2147,9 @@ def _sample_batch_interpol_per_sample(
 def _build_per_sample_grids(
     *,
     input_shape: TypeThreeInts,
-    input_affine: AffineMatrix,
+    input_affines: list[AffineMatrix],
     output_shape: TypeThreeInts,
-    output_affine: AffineMatrix,
+    output_affines: list[AffineMatrix],
     affine_matrices: list[np.ndarray | None],
     control_points_list: list[Tensor | None],
     max_displacements: list[tuple[float, float, float] | None],
@@ -1893,9 +2159,12 @@ def _build_per_sample_grids(
     """Build one sampling grid per batch element and stack them.
 
     Each element reuses the shared single-grid builder with its own
-    affine matrix and elastic field, so the per-instance path inherits
-    the exact geometry of the batch-shared path. A `None` affine and
-    `None` field yield an identity grid (used for gated-out elements).
+    input affine, output affine, affine matrix, and elastic field, so
+    the per-instance path inherits the exact geometry of the
+    batch-shared path, extended to subjects that do not share a space
+    (e.g. different native spacing, or history replay restoring each
+    subject to its own original grid). A `None` affine matrix and `None`
+    field yield an identity geometry (used for gated-out elements).
 
     Returns:
         A `(B, I_out, J_out, K_out, 3)` tensor of input voxel
@@ -1904,9 +2173,9 @@ def _build_per_sample_grids(
     grids = [
         _build_sampling_grid(
             input_shape=input_shape,
-            input_affine=input_affine,
+            input_affine=input_affines[index],
             output_shape=output_shape,
-            output_affine=output_affine,
+            output_affine=output_affines[index],
             affine_matrix=affine_matrices[index],
             control_points=control_points_list[index],
             max_displacement=max_displacements[index],
@@ -2433,6 +2702,88 @@ def _serialize_space(space: TypeTargetSpace | None) -> dict[str, Any] | None:
         "shape": list(shape),
         "affine": affine.numpy().tolist(),
     }
+
+
+def _deserialize_original(mapping: dict[str, Any]) -> dict[str, TypeTargetSpace]:
+    """Deserialize one subject's per-image original spaces.
+
+    Args:
+        mapping: Image name to serialized space, as recorded by
+            `Spatial.make_params`.
+
+    Returns:
+        Image name to deserialized `(shape, affine)` target space.
+
+    Raises:
+        RuntimeError: If any image is missing its recorded space.
+    """
+    spaces = {
+        name: _deserialize_space(serialized) for name, serialized in mapping.items()
+    }
+    if any(space is None for space in spaces.values()):
+        msg = "Spatial inverse needs the original output space"
+        raise RuntimeError(msg)
+    return spaces
+
+
+def _resolve_inverse_target(
+    original: Any,
+) -> TypeTargetSpace | dict[str, TypeTargetSpace] | list[dict[str, TypeTargetSpace]]:
+    """Resolve the inverse target space(s) from a recorded `"original"`.
+
+    Args:
+        original: The `params["original"]` value recorded by
+            `Spatial.make_params`: a flat legacy space, a per-image
+            dict, or a per-subject list of per-image dicts.
+
+    Returns:
+        The target space(s) to pass to `_SpatialInverse`.
+
+    Raises:
+        RuntimeError: If no original output space was recorded.
+    """
+    if not original:
+        msg = "Spatial inverse needs the original output space"
+        raise RuntimeError(msg)
+    if isinstance(original, dict) and set(original) == {"shape", "affine"}:
+        # A history saved before this change stored one shared space for
+        # the whole transform (not one per image): fall back to that
+        # single target for every image.
+        legacy_space = _deserialize_space(original)
+        if legacy_space is None:
+            msg = "Spatial inverse needs the original output space"
+            raise RuntimeError(msg)
+        return legacy_space
+    if isinstance(original, list):
+        # One per-image dict per subject: a batched history, so each
+        # subject's own image returns to its own original grid.
+        return [_deserialize_original(mapping) for mapping in original]
+    return _deserialize_original(original)
+
+
+def _serialize_per_subject_originals(
+    images: dict[str, Any],
+    n: int,
+) -> list[dict[str, Any]]:
+    """One serialized original space per image, per subject.
+
+    Args:
+        images: Image name to image batch, for the selected images.
+        n: Number of subjects in the batch.
+
+    Returns:
+        A list of `n` dicts, each mapping image name to that subject's
+        own serialized `(shape, affine)` space.
+    """
+    return [
+        {
+            name: _serialize_space(
+                (_get_spatial_shape(img_batch), img_batch.affines[index])
+            )
+            for name, img_batch in images.items()
+        }
+        for index in range(n)
+    ]
 
 
 def _deserialize_space(data: dict[str, Any] | None) -> TypeTargetSpace | None:
