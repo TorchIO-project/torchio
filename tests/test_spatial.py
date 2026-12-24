@@ -180,6 +180,27 @@ class TestResample:
         transformed = tio.Resample(target=np.array([2.0, 2.0, 2.0]))(subject)
         assert transformed.t1.spatial_shape == (6, 6, 6)
 
+    def test_second_image_with_different_affine_keeps_its_content(self) -> None:
+        # Two images covering different areas, like CT and PET, must each
+        # be resampled using their own affine, not the first image's. A
+        # ball at world (12, 12, 12) mm in a second image must stay there.
+        def ball(size: int, spacing: float, start: float) -> tio.ScalarImage:
+            x = torch.arange(size) * spacing + start
+            grid_i, grid_j, grid_k = torch.meshgrid(x, x, x, indexing="ij")
+            inside = (grid_i - 12) ** 2 + (grid_j - 12) ** 2 + (grid_k - 12) ** 2 < 25
+            affine = np.diag([spacing, spacing, spacing, 1.0])
+            affine[:3, 3] = start
+            return tio.ScalarImage(inside.float()[None], affine=affine)
+
+        def center(image: tio.ScalarImage) -> list[float]:
+            index = torch.nonzero(image.data[0] > 0.5).double().mean(dim=0).numpy()
+            return (index * image.spacing + image.origin).round(1).tolist()
+
+        subject = tio.Subject(ct=ball(25, 1.0, 0.0), pet=ball(23, 2.0, -4.0))
+        transformed = tio.Resample("ct")(subject)
+
+        assert center(transformed.pet) == center(subject.pet)
+
 
 class TestResampleTargetRange:
     """The spacing form of `target` accepts random ranges and distributions.

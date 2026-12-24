@@ -1135,35 +1135,6 @@ def _apply_spatial_to_batch(
     if not image_names:
         return
 
-    first_img_batch = batch.images[image_names[0]]
-    input_shape = _get_spatial_shape(first_img_batch)
-    input_affine = first_img_batch.affines[0]
-    output_shape = target_space[0] if target_space is not None else input_shape
-    output_affine = target_space[1] if target_space is not None else input_affine
-
-    if per_sample is None:
-        grid = _build_sampling_grid(
-            input_shape=input_shape,
-            input_affine=input_affine,
-            output_shape=output_shape,
-            output_affine=output_affine,
-            affine_matrix=affine_matrix,
-            control_points=control_points,
-            max_displacement=max_displacement,
-            affine_first=affine_first,
-            device=first_img_batch.data.device,
-        )
-    else:
-        grid = _build_grid_per_sample_checked(
-            per_sample=per_sample,
-            first_img_batch=first_img_batch,
-            input_shape=input_shape,
-            input_affine=input_affine,
-            output_shape=output_shape,
-            output_affine=output_affine,
-            affine_first=affine_first,
-        )
-
     # Elements with no geometry and no target resampling must be exact
     # no-ops, but the batched per-sample resample computes through an
     # identity grid in float32, so restore those rows afterwards.
@@ -1174,8 +1145,43 @@ def _apply_spatial_to_batch(
     )
 
     for name in image_names:
+        img_batch = batch.images[name]
+        # Each image keeps its own input shape/affine: a subject's images
+        # can differ in both (e.g. CT and PET), so a grid built from one
+        # image's geometry cannot be reused to sample another. When there
+        # is no shared target, the output grid also matches this image's
+        # own geometry, so Affine/ElasticDeformation leave each image at
+        # its own resolution instead of resampling onto the first image's.
+        input_shape = _get_spatial_shape(img_batch)
+        input_affine = img_batch.affines[0]
+        output_shape = target_space[0] if target_space is not None else input_shape
+        output_affine = target_space[1] if target_space is not None else input_affine
+
+        if per_sample is None:
+            grid = _build_sampling_grid(
+                input_shape=input_shape,
+                input_affine=input_affine,
+                output_shape=output_shape,
+                output_affine=output_affine,
+                affine_matrix=affine_matrix,
+                control_points=control_points,
+                max_displacement=max_displacement,
+                affine_first=affine_first,
+                device=img_batch.data.device,
+            )
+        else:
+            grid = _build_grid_per_sample_checked(
+                per_sample=per_sample,
+                first_img_batch=img_batch,
+                input_shape=input_shape,
+                input_affine=input_affine,
+                output_shape=output_shape,
+                output_affine=output_affine,
+                affine_first=affine_first,
+            )
+
         _resample_image_batch(
-            batch.images[name],
+            img_batch,
             grid=grid,
             per_sample=per_sample,
             input_shape=input_shape,
