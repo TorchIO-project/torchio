@@ -385,6 +385,24 @@ class TestBatch:
         result = tio.CropOrPad(target_shape=20)(batch)
         assert result.t1.data.shape == (3, 1, 20, 20, 20)
 
+    def test_batch_include_uses_included_image_shape(self) -> None:
+        # ct already has the target shape; mri does not. The padding must be
+        # computed from mri (the included image), not from dict order.
+        subject = tio.Subject(
+            ct=tio.ScalarImage(torch.rand(1, 16, 16, 16)),
+            mri=tio.ScalarImage(torch.rand(1, 10, 10, 10)),
+        )
+        batch = SubjectsBatch.from_subjects([subject, subject])
+        result = tio.CropOrPad(16, include=["mri"])(batch)
+        assert result.images["ct"].data.shape[2:] == (16, 16, 16)
+        assert result.images["mri"].data.shape[2:] == (16, 16, 16)
+
+    def test_batch_include_without_match_changes_nothing(self) -> None:
+        # A StopIteration here would end a DataLoader epoch without an error.
+        batch = SubjectsBatch.from_subjects([_make_subject((20, 20, 20))])
+        result = tio.CropOrPad(16, include=["missing"])(batch)
+        assert result.t1.data.shape == (1, 1, 20, 20, 20)
+
 
 # ---------------------------------------------------------------------------
 # Probability

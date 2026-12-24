@@ -163,6 +163,25 @@ class TestBatch:
         result = tio.EnsureShapeMultiple(8, method="crop")(batch)
         assert result.t1.data.shape == (3, 1, 8, 8, 8)
 
+    def test_batch_include_uses_included_image_shape(self) -> None:
+        # ct is already a multiple of 8; mri is not. The target shape must
+        # be derived from mri (the included image), not from dict order.
+        def make_subject() -> tio.Subject:
+            return tio.Subject(
+                ct=tio.ScalarImage(torch.rand(1, 16, 16, 16)),
+                mri=tio.ScalarImage(torch.rand(1, 17, 17, 17)),
+            )
+
+        batch = SubjectsBatch.from_subjects([make_subject(), make_subject()])
+        result = tio.EnsureShapeMultiple(8, include=["mri"])(batch)
+        assert result.images["mri"].data.shape[2:] == (24, 24, 24)
+
+    def test_batch_include_without_match_changes_nothing(self) -> None:
+        # A StopIteration here would end a DataLoader epoch without an error.
+        batch = SubjectsBatch.from_subjects([_make_subject((10, 10, 10))])
+        result = tio.EnsureShapeMultiple(8, include=["missing"])(batch)
+        assert result.t1.data.shape == (1, 1, 10, 10, 10)
+
 
 # ---------------------------------------------------------------------------
 # Multiple images
