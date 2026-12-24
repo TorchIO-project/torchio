@@ -176,6 +176,12 @@ class TestBatch:
         result = tio.EnsureShapeMultiple(8, include=["mri"])(batch)
         assert result.images["mri"].data.shape[2:] == (24, 24, 24)
 
+    def test_batch_include_without_match_changes_nothing(self) -> None:
+        # A StopIteration here would end a DataLoader epoch without an error.
+        batch = SubjectsBatch.from_subjects([_make_subject((10, 10, 10))])
+        result = tio.EnsureShapeMultiple(8, include=["missing"])(batch)
+        assert result.t1.data.shape == (1, 1, 10, 10, 10)
+
 
 # ---------------------------------------------------------------------------
 # Multiple images
