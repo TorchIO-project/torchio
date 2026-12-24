@@ -225,6 +225,67 @@ class TestResample:
         assert restored.pet.spatial_shape == subject.pet.spatial_shape
         assert center(restored.pet) == center(subject.pet)
 
+    def test_batch_with_different_native_spacing_matches_each_subject_alone(
+        self,
+    ) -> None:
+        # Subjects batched together share a shape but not necessarily a
+        # spacing or origin. Resampling the batch must read each subject
+        # with its own affine, not the first subject's, even though the
+        # output grid (derived from the first subject when no explicit
+        # target is given) is shared by the whole batch.
+        def ball(size: int, spacing: float) -> tio.ScalarImage:
+            x = torch.arange(size) * spacing
+            grid_i, grid_j, grid_k = torch.meshgrid(x, x, x, indexing="ij")
+            center = size * spacing / 2
+            inside = (
+                (grid_i - center) ** 2 + (grid_j - center) ** 2 + (grid_k - center) ** 2
+                < 25
+            )
+            affine = np.diag([spacing, spacing, spacing, 1.0])
+            return tio.ScalarImage(inside.float()[None], affine=affine)
+
+        subject_a = tio.Subject(t1=ball(20, 1.0))
+        subject_b = tio.Subject(t1=ball(20, 2.0))
+
+        batch = tio.SubjectsBatch.from_subjects([subject_a, subject_b])
+        together = tio.Resample(1.0)(batch).unbatch()
+
+        shared_target = tio.Resample(1.0)(tio.Subject(t1=subject_a.t1)).t1
+        explicit = ((20, 20, 20), shared_target.affine)
+        alone_b = tio.Resample(explicit)(subject_b).t1
+
+        assert torch.equal(together[1].t1.data, alone_b.data)
+        np.testing.assert_allclose(
+            together[1].t1.affine.numpy(), alone_b.affine.numpy()
+        )
+
+    def test_batch_undo_restores_each_subject_to_its_own_space(self) -> None:
+        # Undoing a batched, shared-target Resample must put each subject's
+        # image back on its own original grid, not the first subject's.
+        def ball(size: int, spacing: float) -> tio.ScalarImage:
+            x = torch.arange(size) * spacing
+            grid_i, grid_j, grid_k = torch.meshgrid(x, x, x, indexing="ij")
+            center = size * spacing / 2
+            inside = (
+                (grid_i - center) ** 2 + (grid_j - center) ** 2 + (grid_k - center) ** 2
+                < 25
+            )
+            affine = np.diag([spacing, spacing, spacing, 1.0])
+            return tio.ScalarImage(inside.float()[None], affine=affine)
+
+        subject_a = tio.Subject(t1=ball(20, 1.0))
+        subject_b = tio.Subject(t1=ball(20, 2.0))
+
+        batch = tio.SubjectsBatch.from_subjects([subject_a, subject_b])
+        transformed = tio.Resample(1.5)(batch)
+        restored = transformed.apply_inverse_transform().unbatch()
+
+        for original, back in zip((subject_a, subject_b), restored, strict=True):
+            assert back.t1.spatial_shape == original.t1.spatial_shape
+            np.testing.assert_allclose(
+                back.t1.affine.numpy(), original.t1.affine.numpy(), atol=1e-4
+            )
+
     def test_image_from_labels_stays_on_its_labels(self) -> None:
         # The new image shares its list of affines with the label map, so
         # resampling the labels must not change how the image is read.
