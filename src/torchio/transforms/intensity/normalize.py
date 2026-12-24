@@ -189,7 +189,7 @@ class Normalize(IntensityTransform):
                 value = in_ranges[name]
                 # A plain tuple means the range is shared across the whole
                 # batch (per_instance=False, or a single-subject call).
-                ranges = value if isinstance(value, list) else [value] * len(data)
+                ranges = _per_sample(value, len(data))
 
             in_min, in_max = _broadcast_ranges(ranges, data)
             in_range = in_max - in_min
@@ -254,9 +254,12 @@ class Normalize(IntensityTransform):
         """
         if self.masking_method is None:
             return None
-        sample = img_batch.data if index is None else img_batch.data[index]
         if callable(self.masking_method) and not isinstance(self.masking_method, str):
-            return self.masking_method(sample).bool()
+            if index is None:
+                # The function always gets one image of shape (C, I, J, K).
+                masks = [self.masking_method(x).bool() for x in img_batch.data]
+                return torch.stack(masks)
+            return self.masking_method(img_batch.data[index]).bool()
         # String key: look up a LabelMap in the batch.
         if isinstance(self.masking_method, str):
             key = self.masking_method
@@ -321,7 +324,7 @@ class _RescaleInverse(IntensityTransform):
                 # (per_instance=False), so replicate it to match the batch
                 # size before restoring.
                 value = self._in_ranges[name]
-                ranges = value if isinstance(value, list) else [value] * len(data)
+                ranges = _per_sample(value, len(data))
             else:
                 continue
 
@@ -358,6 +361,15 @@ class _RescaleInverse(IntensityTransform):
         return batch
 
 
+def _per_sample(value: Any, size: int) -> list[Any]:
+    """Return one pair of numbers per sample.
+
+    A single pair is shared by all samples. Tuples may have become lists, for
+    example when the history was saved as JSON.
+    """
+    return value if isinstance(value[0], (list, tuple)) else [value] * size
+
+
 def _broadcast_ranges(
     ranges: list[tuple[float, float]],
     data: Tensor,
@@ -372,10 +384,8 @@ def _broadcast_ranges(
         A `(min, max)` pair of tensors shaped `(B, 1, ..., 1)`.
     """
     shape = (len(ranges),) + (1,) * (data.ndim - 1)
-    kwargs = {"dtype": data.dtype, "device": data.device}
-    mins = torch.tensor([low for low, _ in ranges], **kwargs).reshape(shape)
-    maxs = torch.tensor([high for _, high in ranges], **kwargs).reshape(shape)
-    return mins, maxs
+    pairs = torch.tensor(ranges, dtype=data.dtype, device=data.device)
+    return pairs[:, 0].reshape(shape), pairs[:, 1].reshape(shape)
 
 
 def _out_min_and_range(

@@ -6,6 +6,7 @@ import warnings
 from collections.abc import Callable
 from typing import Any
 
+import torch
 from torch import Tensor
 
 from ...data.batch import ImagesBatch
@@ -102,17 +103,16 @@ class Standardize(IntensityTransform):
             if name not in stats:
                 continue
             data = img_batch.data.float()
-            value = stats[name]
-            per_sample = value if isinstance(value, list) else [value] * len(data)
-            for index, (mean, std) in enumerate(per_sample):
+            per_sample = _per_sample(stats[name], len(data))
+            for index, (_, std) in enumerate(per_sample):
                 if std == 0:
                     msg = (
                         f"Standard deviation is zero for masked values in"
                         f' "{name}" (sample {index}). Cannot standardize.'
                     )
                     raise RuntimeError(msg)
-                data[index] = (data[index] - mean) / std
-            img_batch.data = data
+            means, stds = _broadcast_stats(per_sample, data)
+            img_batch.data = (data - means) / stds
         return batch
 
     @property
@@ -151,19 +151,29 @@ class _StandardizeInverse(IntensityTransform):
             if name not in self._stats:
                 continue
             data = img_batch.data.float()
-            # A list means per-instance stats, one entry per sample (or a
-            # single entry once SubjectsBatch.unbatch slices per-instance
-            # history down to one subject). A plain tuple means the stats
-            # are shared across the whole batch (per_instance=False), so
-            # replicate it to match the batch size before restoring.
-            value = self._stats[name]
-            sample_stats = value if isinstance(value, list) else [value] * len(data)
-            for index, (mean, std) in enumerate(sample_stats):
-                if std == 0:
-                    continue
-                data[index] = data[index] * std + mean
-            img_batch.data = data
+            per_sample = _per_sample(self._stats[name], len(data))
+            means, stds = _broadcast_stats(per_sample, data)
+            img_batch.data = torch.where(stds == 0, data, data * stds + means)
         return batch
+
+
+def _per_sample(value: Any, size: int) -> list[Any]:
+    """Return one pair of numbers per sample.
+
+    A single pair is shared by all samples. Tuples may have become lists, for
+    example when the history was saved as JSON.
+    """
+    return value if isinstance(value[0], (list, tuple)) else [value] * size
+
+
+def _broadcast_stats(
+    per_sample: list[Any],
+    data: Tensor,
+) -> tuple[Tensor, Tensor]:
+    """Turn one `(mean, std)` pair per sample into tensors that broadcast."""
+    shape = (len(per_sample),) + (1,) * (data.ndim - 1)
+    pairs = torch.tensor(per_sample, dtype=data.dtype, device=data.device)
+    return pairs[:, 0].reshape(shape), pairs[:, 1].reshape(shape)
 
 
 def _get_mask(
@@ -186,9 +196,11 @@ def _get_mask(
     """
     if masking_method is None:
         return None
-    sample = img_batch.data if index is None else img_batch.data[index]
     if callable(masking_method) and not isinstance(masking_method, str):
-        return masking_method(sample).bool()
+        if index is None:
+            # The function always gets one image of shape (C, I, J, K).
+            return torch.stack([masking_method(x).bool() for x in img_batch.data])
+        return masking_method(img_batch.data[index]).bool()
     if isinstance(masking_method, str):
         if masking_method not in batch.images:
             msg = (
