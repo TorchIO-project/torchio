@@ -212,7 +212,9 @@ class Spatial(SpatialTransform):
         control_points: Optional pre-computed coarse displacement
             field with shape `(n_i, n_j, n_k, 3)` in mm.  If given,
             *num_control_points*, *max_displacement*, and
-            *locked_borders* are ignored.
+            *locked_borders* are ignored. Elastic displacement is
+            suppressed along axes with a single voxel in both the input
+            and output, keeping single-slice deformation in plane.
         num_control_points: Number of control points along each
             dimension of the coarse grid.  Can be a single `int`
             (isotropic) or a 3-tuple.  Minimum is 4.  Smaller values
@@ -277,7 +279,8 @@ class Spatial(SpatialTransform):
             intensities to the half-voxel boundary. Along an axis of
             length `n`, coordinates in `[-0.5, n - 0.5)` are inside.
         default_pad_label: Numeric fill value for out-of-bounds label
-            voxels.
+            voxels. For nearest and linear interpolation, a single slice
+            spans `[-0.5, 0.5)` along its singleton axis, as for intensities.
         **kwargs: See [`Transform`][torchio.Transform].
 
     Note:
@@ -1547,6 +1550,14 @@ def _build_sampling_grid(
     if control_points is None:
         return _apply_voxel_mapping(output_coords, mapping)
 
+    # Do not displace a slice out of its plane. Keep the affine mapping
+    # intact: the target grid can still lie outside the input slice.
+    flat_axes = [i for i in range(3) if input_shape[i] == output_shape[i] == 1]
+    if flat_axes:
+        control_points = control_points.clone()
+        control_points[..., flat_axes] = 0
+        max_displacement = _max_abs_displacement(control_points)
+
     output_spacing = np.asarray(output_affine.spacing, dtype=np.float64)
     if max_displacement is None:
         max_displacement = _max_abs_displacement(control_points)
@@ -1697,6 +1708,29 @@ def _sample_batch(
     )
 
 
+def _fill_outside_slice(
+    sampled: Tensor,
+    voxel_grid: Tensor,
+    input_shape: TypeThreeInts,
+    fill: Tensor | None,
+) -> Tensor:
+    """Enforce the half-voxel extent that grid_sample loses on singleton axes."""
+    # With align_corners=True, every coordinate on a singleton axis
+    # maps to index zero, even when sampling a mask of ones.
+    if 1 not in input_shape:
+        return sampled
+    if voxel_grid.ndim == 4:
+        voxel_grid = voxel_grid.unsqueeze(0)
+    for axis, size in enumerate(input_shape):
+        if size == 1:
+            coord = voxel_grid[..., axis]
+            inside = (coord >= -0.5) & (coord < 0.5)
+            sampled = torch.where(
+                inside.unsqueeze(1), sampled, 0.0 if fill is None else fill
+            )
+    return sampled
+
+
 def _sample_batch_grid_sample(
     data: Tensor,
     voxel_grid: Tensor,
@@ -1733,7 +1767,9 @@ def _sample_batch_grid_sample(
         sampled = torch.where(mask > 0.5, sampled, fill_tensor)
 
     # (B, C, K, J, I) -> (B, C, I, J, K)
-    return rearrange(sampled, "b c k j i -> b c i j k").to(data.dtype)
+    sampled = rearrange(sampled, "b c k j i -> b c i j k")
+    sampled = _fill_outside_slice(sampled, voxel_grid, input_shape, fill_tensor)
+    return sampled.to(data.dtype)
 
 
 def _sample_batch_interpol(
@@ -1886,7 +1922,9 @@ def _sample_batch_grid_sample_per_sample(
         )
         sampled = torch.where(mask > 0.5, sampled, fill_tensor)
 
-    return rearrange(sampled, "b c k j i -> b c i j k").to(data.dtype)
+    sampled = rearrange(sampled, "b c k j i -> b c i j k")
+    sampled = _fill_outside_slice(sampled, voxel_grid, input_shape, fill_tensor)
+    return sampled.to(data.dtype)
 
 
 def _sample_batch_interpol_per_sample(
