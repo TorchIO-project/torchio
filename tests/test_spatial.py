@@ -201,6 +201,25 @@ class TestResample:
 
         assert center(transformed.pet) == center(subject.pet)
 
+    def test_image_from_labels_stays_on_its_labels(self) -> None:
+        # The new image shares its list of affines with the label map, so
+        # resampling the labels must not change how the image is read.
+        labels = torch.zeros(1, 12, 12, 12)
+        labels[:, 3:8, 2:9, 4:10] = 1
+        affine = np.diag([2.0, 2.0, 2.0, 1.0])
+        subject = tio.Subject(seg=tio.LabelMap(labels, affine=affine))
+        transform = tio.Compose(
+            [
+                tio.LabelsToImage(mean=[0.0, 1.0], std=[0.0, 0.0]),
+                tio.Resample(1.0, image_interpolation="nearest"),
+            ]
+        )
+
+        transformed = transform(subject)
+
+        image = transformed.image_from_labels
+        assert torch.equal(image.data.float(), transformed.seg.data.float())
+
 
 class TestResampleTargetRange:
     """The spacing form of `target` accepts random ranges and distributions.

@@ -1144,20 +1144,27 @@ def _apply_spatial_to_batch(
         else []
     )
 
+    # Read the input spaces before the loop, which replaces the affines: an
+    # image from `LabelsToImage` shares its list of affines with the labels.
+    input_spaces = {
+        name: (_get_spatial_shape(batch.images[name]), batch.images[name].affines[0])
+        for name in image_names
+    }
+    grids: dict[tuple[TypeThreeInts, bytes, torch.device], Tensor] = {}
     for name in image_names:
         img_batch = batch.images[name]
-        # Each image keeps its own input shape/affine: a subject's images
-        # can differ in both (e.g. CT and PET), so a grid built from one
-        # image's geometry cannot be reused to sample another. When there
-        # is no shared target, the output grid also matches this image's
-        # own geometry, so Affine/ElasticDeformation leave each image at
-        # its own resolution instead of resampling onto the first image's.
-        input_shape = _get_spatial_shape(img_batch)
-        input_affine = img_batch.affines[0]
+        # A subject's images can differ in shape and affine (e.g. CT and
+        # PET), so each one is sampled with the grid for its own space.
+        input_shape, input_affine = input_spaces[name]
         output_shape = target_space[0] if target_space is not None else input_shape
         output_affine = target_space[1] if target_space is not None else input_affine
 
-        if per_sample is None:
+        # Most subjects share one space, so reuse the last grid if it fits.
+        # Keep only that one: it is as large as three images.
+        key = (input_shape, input_affine.numpy().tobytes(), img_batch.data.device)
+        if key in grids:
+            grid = grids[key]
+        elif per_sample is None:
             grid = _build_sampling_grid(
                 input_shape=input_shape,
                 input_affine=input_affine,
@@ -1179,6 +1186,7 @@ def _apply_spatial_to_batch(
                 output_affine=output_affine,
                 affine_first=affine_first,
             )
+        grids = {key: grid}
 
         _resample_image_batch(
             img_batch,
