@@ -452,9 +452,16 @@ class Spatial(SpatialTransform):
         first_shape = _get_spatial_shape(first_batch)
         first_affine = first_batch.affines[0]
 
+        original_spaces = {
+            name: _serialize_space(
+                (_get_spatial_shape(img_batch), img_batch.affines[0])
+            )
+            for name, img_batch in images.items()
+        }
+
         params: dict[str, Any] = {
             "selected_images": list(images.keys()),
-            "original": _serialize_space((first_shape, first_affine)),
+            "original": original_spaces,
             "affine_first": self.affine_first,
             "image_interpolation": self.image_interpolation,
             "label_interpolation": self.label_interpolation,
@@ -629,13 +636,23 @@ class Spatial(SpatialTransform):
         Returns:
             A `_SpatialInverse` that resamples back to the original grid.
         """
-        original_space = _deserialize_space(params["original"])
-        if original_space is None:
+        original = params["original"]
+        if not original:
+            msg = "Spatial inverse needs the original output space"
+            raise RuntimeError(msg)
+        original_spaces = {
+            name: _deserialize_space(serialized) for name, serialized in original.items()
+        }
+        if any(space is None for space in original_spaces.values()):
             msg = "Spatial inverse needs the original output space"
             raise RuntimeError(msg)
 
         common: dict[str, Any] = {
-            "target": original_space,
+            # Each image returns to its own original space, not a single
+            # shared one: a subject's images can have different shapes
+            # and affines (e.g. CT and PET), so undoing a shared-target
+            # Resample must not put every image back on the same grid.
+            "target": original_spaces,
             "affine_first": not params["affine_first"],
             "image_interpolation": params["image_interpolation"],
             "label_interpolation": params["label_interpolation"],
@@ -687,7 +704,7 @@ class _SpatialInverse(SpatialTransform):
     def __init__(
         self,
         *,
-        target: TypeTargetSpace,
+        target: TypeTargetSpace | dict[str, TypeTargetSpace],
         affine_matrix: npt.ArrayLike | None,
         control_points: TypeControlPoints | None,
         affine_first: bool,
@@ -1111,7 +1128,7 @@ def _apply_spatial_to_batch(
     *,
     batch: SubjectsBatch,
     image_names: list[str],
-    target_space: TypeTargetSpace | None,
+    target_space: TypeTargetSpace | dict[str, TypeTargetSpace] | None,
     affine_matrix: np.ndarray | None,
     control_points: Tensor | None,
     max_displacement: tuple[float, float, float] | None,
@@ -1156,12 +1173,28 @@ def _apply_spatial_to_batch(
         # A subject's images can differ in shape and affine (e.g. CT and
         # PET), so each one is sampled with the grid for its own space.
         input_shape, input_affine = input_spaces[name]
-        output_shape = target_space[0] if target_space is not None else input_shape
-        output_affine = target_space[1] if target_space is not None else input_affine
+        if isinstance(target_space, dict):
+            image_target = target_space.get(name)
+        else:
+            image_target = target_space
+        output_shape = image_target[0] if image_target is not None else input_shape
+        output_affine = (
+            image_target[1] if image_target is not None else input_affine
+        )
 
         # Most subjects share one space, so reuse the last grid if it fits.
-        # Keep only that one: it is as large as three images.
-        key = (input_shape, input_affine.numpy().tobytes(), img_batch.data.device)
+        # Keep only that one: it is as large as three images. The key must
+        # include the output target too: after history replay (undoing a
+        # shared-target Resample) each image returns to its own original
+        # space, so two images can share an input space while needing
+        # different grids.
+        key = (
+            input_shape,
+            input_affine.numpy().tobytes(),
+            output_shape,
+            output_affine.numpy().tobytes(),
+            img_batch.data.device,
+        )
         if key in grids:
             grid = grids[key]
         elif per_sample is None:

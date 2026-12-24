@@ -201,6 +201,30 @@ class TestResample:
 
         assert center(transformed.pet) == center(subject.pet)
 
+    def test_inverse_restores_each_image_to_its_own_space(self) -> None:
+        # Undoing a shared-target Resample must put each image back on its
+        # own original grid, not on the first image's. The history only
+        # used to keep the first image's space, so the second image came
+        # back on the wrong grid, with the wrong shape, no error.
+        def ball(size: int, spacing: float, start: float) -> tio.ScalarImage:
+            x = torch.arange(size) * spacing + start
+            grid_i, grid_j, grid_k = torch.meshgrid(x, x, x, indexing="ij")
+            inside = (grid_i - 12) ** 2 + (grid_j - 12) ** 2 + (grid_k - 12) ** 2 < 25
+            affine = np.diag([spacing, spacing, spacing, 1.0])
+            affine[:3, 3] = start
+            return tio.ScalarImage(inside.float()[None], affine=affine)
+
+        def center(image: tio.ScalarImage) -> list[float]:
+            index = torch.nonzero(image.data[0] > 0.5).double().mean(dim=0).numpy()
+            return (index * image.spacing + image.origin).round(1).tolist()
+
+        subject = tio.Subject(ct=ball(25, 1.0, 0.0), pet=ball(23, 2.0, -4.0))
+        transformed = tio.Resample(1.5)(subject)
+        restored = transformed.apply_inverse_transform()
+
+        assert restored.pet.spatial_shape == subject.pet.spatial_shape
+        assert center(restored.pet) == center(subject.pet)
+
     def test_image_from_labels_stays_on_its_labels(self) -> None:
         # The new image shares its list of affines with the label map, so
         # resampling the labels must not change how the image is read.
