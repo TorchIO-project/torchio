@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import numpy as np
 import pytest
 import torch
@@ -208,6 +210,32 @@ class TestBatch:
                 atol=1e-4,
                 rtol=0,
             )
+
+    def test_inverse_with_history_from_json(self) -> None:
+        # JSON has no tuples, so one shared pair comes back as a list. It must
+        # not be taken for a list with one pair per sample.
+        subject = _make_subject()
+        original = subject.t1.data.clone()
+        result = tio.Standardize()(subject)
+        step = result.applied_transforms[-1]
+        step.params = json.loads(json.dumps(step.params))
+        restored = result.apply_inverse_transform()
+        torch.testing.assert_close(restored.t1.data, original, atol=1e-3, rtol=0)
+
+    def test_masking_function_always_gets_one_image(self) -> None:
+        # The shape must be (C, I, J, K) for a subject and for a batch.
+        shapes = []
+
+        def above_mean(tensor: torch.Tensor) -> torch.Tensor:
+            shapes.append(tuple(tensor.shape))
+            return tensor > tensor.mean()
+
+        subject = _make_subject()
+        batch = tio.SubjectsBatch.from_subjects([subject, subject])
+        tio.Standardize(masking_method=above_mean)(subject)
+        tio.Standardize(masking_method=above_mean)(batch)
+        tio.Standardize(masking_method=above_mean, per_instance=False)(batch)
+        assert set(shapes) == {(1, 10, 10, 10)}
 
 
 class TestDocstring:
