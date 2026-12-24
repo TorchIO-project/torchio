@@ -180,6 +180,46 @@ class TestResample:
         transformed = tio.Resample(target=np.array([2.0, 2.0, 2.0]))(subject)
         assert transformed.t1.spatial_shape == (6, 6, 6)
 
+    def test_second_image_with_different_affine_keeps_its_content(self) -> None:
+        # Two images covering different areas, like CT and PET, must each
+        # be resampled using their own affine, not the first image's. A
+        # ball at world (12, 12, 12) mm in a second image must stay there.
+        def ball(size: int, spacing: float, start: float) -> tio.ScalarImage:
+            x = torch.arange(size) * spacing + start
+            grid_i, grid_j, grid_k = torch.meshgrid(x, x, x, indexing="ij")
+            inside = (grid_i - 12) ** 2 + (grid_j - 12) ** 2 + (grid_k - 12) ** 2 < 25
+            affine = np.diag([spacing, spacing, spacing, 1.0])
+            affine[:3, 3] = start
+            return tio.ScalarImage(inside.float()[None], affine=affine)
+
+        def center(image: tio.ScalarImage) -> list[float]:
+            index = torch.nonzero(image.data[0] > 0.5).double().mean(dim=0).numpy()
+            return (index * image.spacing + image.origin).round(1).tolist()
+
+        subject = tio.Subject(ct=ball(25, 1.0, 0.0), pet=ball(23, 2.0, -4.0))
+        transformed = tio.Resample("ct")(subject)
+
+        assert center(transformed.pet) == center(subject.pet)
+
+    def test_image_from_labels_stays_on_its_labels(self) -> None:
+        # The new image shares its list of affines with the label map, so
+        # resampling the labels must not change how the image is read.
+        labels = torch.zeros(1, 12, 12, 12)
+        labels[:, 3:8, 2:9, 4:10] = 1
+        affine = np.diag([2.0, 2.0, 2.0, 1.0])
+        subject = tio.Subject(seg=tio.LabelMap(labels, affine=affine))
+        transform = tio.Compose(
+            [
+                tio.LabelsToImage(mean=[0.0, 1.0], std=[0.0, 0.0]),
+                tio.Resample(1.0, image_interpolation="nearest"),
+            ]
+        )
+
+        transformed = transform(subject)
+
+        image = transformed.image_from_labels
+        assert torch.equal(image.data.float(), transformed.seg.data.float())
+
 
 class TestResampleTargetRange:
     """The spacing form of `target` accepts random ranges and distributions.
