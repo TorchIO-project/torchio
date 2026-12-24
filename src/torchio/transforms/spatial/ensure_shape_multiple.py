@@ -143,6 +143,8 @@ class EnsureShapeMultiple(SpatialTransform):
 
     def make_params(self, batch: SubjectsBatch) -> dict[str, Any]:
         images = self._get_images(batch)
+        if not images:
+            return {"target_shape": None}
         first_images = next(iter(images.values()))
         data_tensor = first_images.data
         current_shape: TypeThreeInts = (
@@ -163,6 +165,8 @@ class EnsureShapeMultiple(SpatialTransform):
         params: dict[str, Any],
     ) -> SubjectsBatch:
         target_shape = params["target_shape"]
+        if target_shape is None:
+            return batch
         crop_or_pad = CropOrPad(
             target_shape=target_shape,
             padding_mode=self.padding_mode,
