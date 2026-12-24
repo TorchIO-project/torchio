@@ -666,6 +666,37 @@ class TestPadValue:
         val = _compute_channel_pad_value(t, "otsu")
         assert isinstance(val, float)
 
+    @pytest.mark.parametrize("per_instance", [False, True])
+    @pytest.mark.parametrize("interpolation", ["nearest", "linear"])
+    @pytest.mark.parametrize("pad_value", ["minimum", "mean", "otsu"])
+    def test_batch_pads_each_subject_with_its_own_value(
+        self,
+        pad_value: str,
+        interpolation: str,
+        per_instance: bool,
+    ) -> None:
+        torch.manual_seed(0)
+        data = 1 + torch.rand(2, 10, 10, 10)
+        subjects = [
+            tio.Subject(t1=tio.ScalarImage(data * scale)) for scale in (1, 10, 100)
+        ]
+        # The rotation is fixed, so the batch and single results are comparable
+        transform = AffineTransform(
+            degrees=(45.0, 45.0),
+            default_pad_value=pad_value,
+            image_interpolation=interpolation,
+            per_instance=per_instance,
+        )
+        batch = tio.SubjectsBatch.from_subjects(subjects)
+        result = transform(batch).t1.data
+        for subject, transformed in zip(subjects, result, strict=True):
+            torch.testing.assert_close(transformed, transform(subject).t1.data)
+            # This corner falls outside the input, so it must hold the fill value
+            expected = torch.tensor(
+                [_compute_channel_pad_value(c, pad_value) for c in subject.t1.data]
+            )
+            torch.testing.assert_close(transformed[:, 0, 0, 0], expected)
+
 
 class TestBorderMeanAndOtsu:
     def test_border_mean_no_otsu(self) -> None:
