@@ -492,6 +492,17 @@ class Spatial(SpatialTransform):
             params["max_displacement"] = (
                 list(max_displacement) if max_displacement else None
             )
+            # The sampled transform is shared, but a batch's subjects can
+            # still have different original affines (per-instance
+            # sampling only controls the *applied* geometry). Record one
+            # original space per subject so undo returns each one to its
+            # own grid, not just the first subject's.
+            if batch.batch_size > 1:
+                params["original"] = _serialize_per_subject_originals(
+                    images, batch.batch_size
+                )
+                params["_batch_size"] = batch.batch_size
+                params["_batched_keys"] = ["original"]
             return params
 
         keep = self._keep_mask(batch, n)
@@ -513,15 +524,7 @@ class Spatial(SpatialTransform):
         # One per-image-name dict per subject, so undoing a batched Resample
         # can put each subject's own image back on its own original grid,
         # not just the first subject's (see _apply_spatial_to_batch).
-        params["original"] = [
-            {
-                name: _serialize_space(
-                    (_get_spatial_shape(img_batch), img_batch.affines[index])
-                )
-                for name, img_batch in images.items()
-            }
-            for index in range(n)
-        ]
+        params["original"] = _serialize_per_subject_originals(images, n)
         self._tag_batched(
             params,
             batch,
@@ -648,30 +651,7 @@ class Spatial(SpatialTransform):
         Returns:
             A `_SpatialInverse` that resamples back to the original grid.
         """
-        original = params["original"]
-        if not original:
-            msg = "Spatial inverse needs the original output space"
-            raise RuntimeError(msg)
-
-        def _deserialize_original(
-            mapping: dict[str, Any],
-        ) -> dict[str, TypeTargetSpace]:
-            spaces = {
-                name: _deserialize_space(serialized)
-                for name, serialized in mapping.items()
-            }
-            if any(space is None for space in spaces.values()):
-                msg = "Spatial inverse needs the original output space"
-                raise RuntimeError(msg)
-            return spaces
-
-        target: dict[str, TypeTargetSpace] | list[dict[str, TypeTargetSpace]]
-        if isinstance(original, list):
-            # One per-image dict per subject: a batched history, so each
-            # subject's own image returns to its own original grid.
-            target = [_deserialize_original(mapping) for mapping in original]
-        else:
-            target = _deserialize_original(original)
+        target = _resolve_inverse_target(params["original"])
 
         common: dict[str, Any] = {
             # Each image returns to its own original space, not a single
@@ -2722,6 +2702,88 @@ def _serialize_space(space: TypeTargetSpace | None) -> dict[str, Any] | None:
         "shape": list(shape),
         "affine": affine.numpy().tolist(),
     }
+
+
+def _deserialize_original(mapping: dict[str, Any]) -> dict[str, TypeTargetSpace]:
+    """Deserialize one subject's per-image original spaces.
+
+    Args:
+        mapping: Image name to serialized space, as recorded by
+            `Spatial.make_params`.
+
+    Returns:
+        Image name to deserialized `(shape, affine)` target space.
+
+    Raises:
+        RuntimeError: If any image is missing its recorded space.
+    """
+    spaces = {
+        name: _deserialize_space(serialized) for name, serialized in mapping.items()
+    }
+    if any(space is None for space in spaces.values()):
+        msg = "Spatial inverse needs the original output space"
+        raise RuntimeError(msg)
+    return spaces
+
+
+def _resolve_inverse_target(
+    original: Any,
+) -> TypeTargetSpace | dict[str, TypeTargetSpace] | list[dict[str, TypeTargetSpace]]:
+    """Resolve the inverse target space(s) from a recorded `"original"`.
+
+    Args:
+        original: The `params["original"]` value recorded by
+            `Spatial.make_params`: a flat legacy space, a per-image
+            dict, or a per-subject list of per-image dicts.
+
+    Returns:
+        The target space(s) to pass to `_SpatialInverse`.
+
+    Raises:
+        RuntimeError: If no original output space was recorded.
+    """
+    if not original:
+        msg = "Spatial inverse needs the original output space"
+        raise RuntimeError(msg)
+    if isinstance(original, dict) and set(original) == {"shape", "affine"}:
+        # A history saved before this change stored one shared space for
+        # the whole transform (not one per image): fall back to that
+        # single target for every image.
+        legacy_space = _deserialize_space(original)
+        if legacy_space is None:
+            msg = "Spatial inverse needs the original output space"
+            raise RuntimeError(msg)
+        return legacy_space
+    if isinstance(original, list):
+        # One per-image dict per subject: a batched history, so each
+        # subject's own image returns to its own original grid.
+        return [_deserialize_original(mapping) for mapping in original]
+    return _deserialize_original(original)
+
+
+def _serialize_per_subject_originals(
+    images: dict[str, Any],
+    n: int,
+) -> list[dict[str, Any]]:
+    """One serialized original space per image, per subject.
+
+    Args:
+        images: Image name to image batch, for the selected images.
+        n: Number of subjects in the batch.
+
+    Returns:
+        A list of `n` dicts, each mapping image name to that subject's
+        own serialized `(shape, affine)` space.
+    """
+    return [
+        {
+            name: _serialize_space(
+                (_get_spatial_shape(img_batch), img_batch.affines[index])
+            )
+            for name, img_batch in images.items()
+        }
+        for index in range(n)
+    ]
 
 
 def _deserialize_space(data: dict[str, Any] | None) -> TypeTargetSpace | None:

@@ -284,6 +284,34 @@ class TestResample:
                 back.t1.affine.numpy(), original.t1.affine.numpy(), atol=1e-4
             )
 
+    def test_batch_undo_restores_each_subject_with_per_instance_false(self) -> None:
+        # per_instance=False shares the sampled transform across the batch,
+        # but subjects can still enter with different original affines:
+        # undo must still return each one to its own grid, not the first
+        # subject's (regression, see discussion on #1582).
+        def ball(size: int, spacing: float) -> tio.ScalarImage:
+            x = torch.arange(size) * spacing
+            grid_i, grid_j, grid_k = torch.meshgrid(x, x, x, indexing="ij")
+            center = size * spacing / 2
+            inside = (grid_i - center) ** 2 + (grid_j - center) ** 2 + (
+                grid_k - center
+            ) ** 2 < 25
+            affine = np.diag([spacing, spacing, spacing, 1.0])
+            return tio.ScalarImage(inside.float()[None], affine=affine)
+
+        subject_a = tio.Subject(t1=ball(20, 1.0))
+        subject_b = tio.Subject(t1=ball(20, 2.0))
+
+        batch = tio.SubjectsBatch.from_subjects([subject_a, subject_b])
+        transformed = tio.Resample(1.5, per_instance=False)(batch)
+        restored = transformed.apply_inverse_transform().unbatch()
+
+        for original, back in zip((subject_a, subject_b), restored, strict=True):
+            assert back.t1.spatial_shape == original.t1.spatial_shape
+            np.testing.assert_allclose(
+                back.t1.affine.numpy(), original.t1.affine.numpy(), atol=1e-4
+            )
+
     def test_image_from_labels_stays_on_its_labels(self) -> None:
         # The new image shares its list of affines with the label map, so
         # resampling the labels must not change how the image is read.
@@ -1082,6 +1110,34 @@ class TestEdgeCases:
 
         dist = Normal(0.0, 1.0)
         assert _normalize_parameter_value(dist) is dist
+
+
+class TestLegacyHistory:
+    """`inverse` must still undo histories saved before per-image targets."""
+
+    def test_inverse_handles_legacy_flat_original(self) -> None:
+        # Before per-image targets, "original" was one flat serialized
+        # space (shape/affine), not a dict keyed by image name. Replaying
+        # such a history must not raise (regression, see discussion on
+        # #1582).
+        subject = _make_subject(shape=(12, 12, 12), spacing=(1.0, 1.0, 1.0))
+        original_affine = subject.t1.affine.clone()
+        original_shape = subject.t1.spatial_shape
+
+        transformed = tio.Resample(2)(subject)
+        legacy_params = dict(transformed.applied_transforms[-1].params)
+        legacy_params["original"] = {
+            "shape": list(original_shape),
+            "affine": original_affine.numpy().tolist(),
+        }
+
+        inverse_transform = tio.Spatial().inverse(legacy_params)
+        restored = inverse_transform(transformed)
+
+        assert restored.t1.spatial_shape == original_shape
+        np.testing.assert_allclose(
+            restored.t1.affine.numpy(), original_affine.numpy(), atol=1e-4
+        )
 
 
 class TestExports:
