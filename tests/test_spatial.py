@@ -237,10 +237,9 @@ class TestResample:
             x = torch.arange(size) * spacing
             grid_i, grid_j, grid_k = torch.meshgrid(x, x, x, indexing="ij")
             center = size * spacing / 2
-            inside = (
-                (grid_i - center) ** 2 + (grid_j - center) ** 2 + (grid_k - center) ** 2
-                < 25
-            )
+            inside = (grid_i - center) ** 2 + (grid_j - center) ** 2 + (
+                grid_k - center
+            ) ** 2 < 25
             affine = np.diag([spacing, spacing, spacing, 1.0])
             return tio.ScalarImage(inside.float()[None], affine=affine)
 
@@ -266,10 +265,9 @@ class TestResample:
             x = torch.arange(size) * spacing
             grid_i, grid_j, grid_k = torch.meshgrid(x, x, x, indexing="ij")
             center = size * spacing / 2
-            inside = (
-                (grid_i - center) ** 2 + (grid_j - center) ** 2 + (grid_k - center) ** 2
-                < 25
-            )
+            inside = (grid_i - center) ** 2 + (grid_j - center) ** 2 + (
+                grid_k - center
+            ) ** 2 < 25
             affine = np.diag([spacing, spacing, spacing, 1.0])
             return tio.ScalarImage(inside.float()[None], affine=affine)
 
