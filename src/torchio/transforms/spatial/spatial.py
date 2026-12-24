@@ -641,7 +641,8 @@ class Spatial(SpatialTransform):
             msg = "Spatial inverse needs the original output space"
             raise RuntimeError(msg)
         original_spaces = {
-            name: _deserialize_space(serialized) for name, serialized in original.items()
+            name: _deserialize_space(serialized)
+            for name, serialized in original.items()
         }
         if any(space is None for space in original_spaces.values()):
             msg = "Spatial inverse needs the original output space"
@@ -1178,9 +1179,7 @@ def _apply_spatial_to_batch(
         else:
             image_target = target_space
         output_shape = image_target[0] if image_target is not None else input_shape
-        output_affine = (
-            image_target[1] if image_target is not None else input_affine
-        )
+        output_affine = image_target[1] if image_target is not None else input_affine
 
         # Most subjects share one space, so reuse the last grid if it fits.
         # Keep only that one: it is as large as three images. The key must
