@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import SimpleITK as sitk
 import torch
 
 import torchio as tio
@@ -102,6 +103,79 @@ class TestSpatial:
 
 
 class TestResample:
+    @pytest.mark.parametrize("fill", [0.0, -1000.0])
+    def test_linear_upsampling_keeps_faces_edges_and_corners(self, fill: float) -> None:
+        data = torch.full((1, 10, 10, 10), 100.0)
+        subject = tio.Subject(t1=tio.ScalarImage(data))
+        result = tio.Resample(0.5, default_pad_value=fill)(subject)
+        torch.testing.assert_close(result.t1.data, torch.full((1, 20, 20, 20), 100.0))
+
+    @pytest.mark.parametrize("shape", [(5, 7, 9), (5, 7, 1)])
+    def test_linear_half_voxel_limits(self, shape: tuple[int, int, int]) -> None:
+        data = torch.stack([torch.full(shape, 100.0), torch.full(shape, 200.0)])
+        minima = torch.tensor([-12.0, 7.0])
+        i, j, k = shape
+        data[:, i // 2, j // 2, k // 2] = minima
+        subject = tio.Subject(t1=tio.ScalarImage(data))
+
+        # Output index 0 maps to -0.5 and the last index maps to n - 0.5.
+        affine = np.eye(4)
+        affine[:3, 3] = -0.5
+        result = tio.Resample(((i + 1, j + 1, k + 1), affine))(subject).t1.data
+        torch.testing.assert_close(result[:, 0, 0, 0], torch.tensor([100.0, 200.0]))
+        for axis in (1, 2, 3):
+            outside = result.select(axis, -1)
+            expected = minima[:, None, None].expand_as(outside)
+            torch.testing.assert_close(outside, expected)
+
+    @pytest.mark.parametrize("pad_label", [0, 7])
+    def test_single_slice_image_and_mask_have_the_same_extent(
+        self, pad_label: int
+    ) -> None:
+        data = torch.ones(1, 5, 7, 1)
+        subject = tio.Subject(t1=tio.ScalarImage(data), seg=tio.LabelMap(data.int()))
+        # Sample the slice at -1, -0.5, 0, 0.5 and 1 in input voxel units.
+        target = np.diag([1.0, 1.0, 0.5, 1.0])
+        target[2, 3] = -1
+        result = tio.Resample(
+            ((5, 7, 5), target), default_pad_value=-1, default_pad_label=pad_label
+        )(subject)
+
+        for image, fill in ((result.t1, -1), (result.seg, pad_label)):
+            expected = torch.full_like(image.data, fill)
+            expected[..., 1:3] = 1
+            torch.testing.assert_close(image.data, expected)
+
+    def test_linear_resampling_matches_simpleitk_at_image_boundaries(self) -> None:
+        values = np.arange(1, 61, dtype=np.float32).reshape(5, 4, 3)
+        # TorchIO tensors use I,J,K. SimpleITK's array interface uses K,J,I.
+        source = sitk.GetImageFromArray(values.T)
+        source.SetSpacing((1.0, 2.0, 4.0))
+
+        # Sample both half-voxel limits and their neighbors at quarter-voxel steps.
+        target = sitk.Image([4 * n + 3 for n in source.GetSize()], sitk.sitkFloat32)
+        target.SetSpacing([s / 4 for s in source.GetSpacing()])
+        target.SetOrigin([-0.75 * s for s in source.GetSpacing()])
+        fill = -37.0
+        expected = sitk.Resample(
+            source, target, sitk.Transform(), sitk.sitkLinear, fill
+        )
+
+        # Express the same SimpleITK (LPS) grids in TorchIO's RAS frame.
+        source_affine = np.diag([-1.0, -2.0, 4.0, 1.0])
+        target_to_source = np.diag([0.25, 0.25, 0.25, 1.0])
+        target_to_source[:3, 3] = -0.75
+        subject = tio.Subject(t1=tio.ScalarImage(values[None], affine=source_affine))
+        transform = tio.Resample(
+            (target.GetSize(), source_affine @ target_to_source), default_pad_value=fill
+        )
+        np.testing.assert_allclose(
+            transform(subject).t1.data[0].numpy(),
+            sitk.GetArrayFromImage(expected).T,
+            rtol=1e-6,
+            atol=1e-5,
+        )
+
     def test_spacing_target_changes_shape_and_affine(self) -> None:
         subject = _make_subject(shape=(12, 12, 12), spacing=(1.0, 1.0, 1.0))
         transformed = tio.Resample(2)(subject)
@@ -391,6 +465,22 @@ class TestAffine:
 
 
 class TestSpatialPerInstance:
+    @pytest.mark.parametrize("per_instance", [False, True])
+    def test_subvoxel_translation_preserves_constant_images(
+        self, per_instance: bool
+    ) -> None:
+        subjects = [
+            tio.Subject(t1=tio.ScalarImage(torch.full((1, 5, 7, 9), value)))
+            for value in (100.0, 200.0)
+        ]
+        batch = tio.SubjectsBatch.from_subjects(subjects)
+        expected = batch.t1.data.clone()
+        # All shifts stay inside the half-voxel extent on each axis.
+        transform = AffineTransform(
+            translation=(0.26, 0.35), default_pad_value=0.0, per_instance=per_instance
+        )
+        torch.testing.assert_close(transform(batch).t1.data, expected)
+
     def _identical_batch(
         self,
         batch_size: int = 4,
@@ -404,6 +494,40 @@ class TestSpatialPerInstance:
             tio.Subject(t1=tio.ScalarImage(data.clone())) for _ in range(batch_size)
         ]
         return tio.SubjectsBatch.from_subjects(subjects)
+
+    def test_per_instance_translation_out_of_sagittal_slice(self) -> None:
+        # The slice normal points along world X. Its thickness is 3 mm.
+        affine = np.array([[0, 0, 3, 0], [1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 0, 1]])
+        data = torch.ones(1, 8, 9, 1)
+        subjects = [
+            tio.Subject(
+                t1=tio.ScalarImage(data, affine=affine),
+                seg=tio.LabelMap(data.int(), affine=affine),
+            )
+            for _ in range(2)
+        ]
+        batch = tio.SubjectsBatch.from_subjects(subjects)
+        result = AffineTransform(
+            translation=(2, 0, 0), default_pad_value=0, per_instance=True
+        )(batch)
+        assert "_batched_keys" in result.applied_transforms[-1].params
+        assert not result.t1.data.any()
+        assert not result.seg.data.any()
+
+    def test_per_instance_nearest_uses_nonzero_fill(self) -> None:
+        batch = self._identical_batch(batch_size=2, shape=(5, 4, 3))
+        fill = -17.0
+        expected = torch.full_like(batch.t1.data, fill)
+        expected[:, :, 1:] = batch.t1.data[:, :, :-1]
+        transform = AffineTransform(
+            translation=(0.75, 0, 0),
+            image_interpolation="nearest",
+            default_pad_value=fill,
+            per_instance=True,
+        )
+        result = transform(batch)
+        assert "_batched_keys" in result.applied_transforms[-1].params
+        torch.testing.assert_close(result.t1.data, expected, rtol=0, atol=0)
 
     def test_per_instance_rotations_differ(self) -> None:
         torch.manual_seed(0)
@@ -566,6 +690,32 @@ class TestSpatialPerInstance:
 
 
 class TestElasticDeformation:
+    @pytest.mark.parametrize("axis", [0, 1, 2])
+    def test_single_slice_keeps_only_in_plane_displacement(self, axis: int) -> None:
+        shape = [9, 9, 9]
+        shape[axis] = 1
+        data = torch.arange(81.0).reshape(1, *shape)
+        subject = tio.Subject(t1=tio.ScalarImage(data))
+        points = torch.zeros(5, 5, 5, 3)
+        points[..., (axis + 1) % 3] = 1
+        in_plane = tio.ElasticDeformation(control_points=points)(subject)
+        assert not torch.equal(in_plane.t1.data, data)
+
+        points[..., axis] = 1
+        result = tio.ElasticDeformation(control_points=points)(subject)
+        torch.testing.assert_close(result.t1.data, in_plane.t1.data)
+
+    def test_single_slice_unlocked_borders_ignore_normal_motion(self) -> None:
+        subject = _make_subject(shape=(17, 17, 1))
+        transform = tio.ElasticDeformation(
+            max_displacement=(0, 0, 4), locked_borders=0, default_pad_value=-1
+        )
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(0)
+            result = transform(subject)
+        torch.testing.assert_close(result.t1.data, subject.t1.data)
+        torch.testing.assert_close(result.seg.data, subject.seg.data)
+
     def test_accepts_tensor_control_points(self) -> None:
         subject = _make_subject()
         control_points = torch.zeros(5, 5, 5, 3)
