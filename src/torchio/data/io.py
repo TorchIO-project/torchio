@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import tempfile
 from io import IOBase
 from pathlib import Path
@@ -11,11 +12,14 @@ from typing import cast
 import fsspec
 import nibabel as nib
 import numpy as np
+import numpy.typing as npt
 import SimpleITK as sitk
 import torch
 from einops import rearrange
 
 from ..types import TypeImageData
+from ..types import TypePath
+from ..types import TypeSpatialShape
 
 # NIfTI/TorchIO use RAS+; SimpleITK uses LPS+.  Multiplying the first
 # two rows of the 4x4 affine by -1 converts between the two conventions.
@@ -172,6 +176,49 @@ def read_sitk(path: Path, **kwargs: Any) -> tuple[TypeImageData, np.ndarray]:
     affine = _RAS_TO_LPS @ lps_affine
     tensor = _numpy_to_tensor(data.copy())
     return tensor, affine
+
+
+def read_raw(
+    path: TypePath,
+    *,
+    shape: TypeSpatialShape,
+    dtype: npt.DTypeLike,
+    affine: np.ndarray,
+) -> tuple[TypeImageData, np.ndarray]:
+    """Read a single-channel, headerless 3D volume.
+
+    Args:
+        path: Path to the binary file, with no header or padding.
+        shape: Spatial dimensions `(I, J, K)`. The I index varies fastest
+            on disk, followed by J and then K.
+        dtype: NumPy data type, including byte order (e.g. `"<i2"` for
+            little-endian signed 16-bit integers).
+        affine: 4x4 matrix mapping voxel indices to RAS+ coordinates.
+
+    Returns:
+        A tensor of shape `(1, I, J, K)` and the supplied affine.
+    """
+    if len(shape) != 3 or any(size <= 0 for size in shape):
+        msg = f"Expected three positive spatial dimensions, got {shape}"
+        raise ValueError(msg)
+
+    path = Path(path)
+    data_type = np.dtype(dtype)
+    expected = math.prod(shape) * data_type.itemsize
+    actual = path.stat().st_size
+    if actual != expected:
+        msg = (
+            f"Expected {expected} bytes for {shape} with dtype {data_type},"
+            f" got {actual}"
+        )
+        raise ValueError(msg)
+
+    data = np.fromfile(path, dtype=data_type)
+    # PyTorch requires native byte order.
+    if not data_type.isnative:
+        data = data.byteswap(inplace=True).view(data_type.newbyteorder("="))
+    volume = data.reshape(shape, order="F")
+    return _numpy_to_tensor(volume[None]), affine
 
 
 def default_reader(path: Path, **kwargs: Any) -> tuple[TypeImageData, np.ndarray]:
