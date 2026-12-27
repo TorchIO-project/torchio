@@ -593,6 +593,49 @@ class TestImageIO:
         image = ScalarImage(path, reader=npy_reader)
         assert image.shape == (1, 10, 10, 10)
 
+    @pytest.mark.parametrize(
+        ("dtype", "expected_dtype"),
+        [("<f4", torch.float32), (">u2", torch.int32)],
+    )
+    def test_raw_reader(self, tmp_path: Path, dtype: str, expected_dtype: torch.dtype):
+        from torchio.data.io import read_raw
+
+        path = tmp_path / "volume.raw"
+        slices = np.arange(24).reshape(4, 3, 2)
+        slices[-1, -1, -1] = 65535
+        slices.astype(dtype).tofile(path)
+        affine = np.diag([-0.5, 0.75, 2.0, 1.0])
+        affine[:3, 3] = [10, 20, 30]
+        image = ScalarImage(
+            path,
+            reader=read_raw,
+            reader_kwargs={"shape": (2, 3, 4), "dtype": dtype, "affine": affine},
+        )
+
+        assert not image.is_loaded
+        assert image.shape == (1, 2, 3, 4)
+        assert image.data.dtype == expected_dtype
+        np.testing.assert_array_equal(image.data[0].numpy(), slices.T)
+        np.testing.assert_array_equal(image.affine, affine)
+
+    @pytest.mark.parametrize("size", [47, 49])
+    def test_raw_reader_wrong_size(self, tmp_path: Path, size: int):
+        from torchio.data.io import read_raw
+
+        path = tmp_path / "volume.raw"
+        path.write_bytes(bytes(size))
+        with pytest.raises(ValueError, match=f"Expected 48 bytes.*got {size}"):
+            read_raw(path, shape=(2, 3, 4), dtype=np.int16, affine=np.eye(4))
+
+    @pytest.mark.parametrize("shape", [(2, 3), (2, 0, 4), (2, 3, -1)])
+    def test_raw_reader_invalid_shape(self, tmp_path: Path, shape: tuple[int, ...]):
+        from torchio.data.io import read_raw
+
+        path = tmp_path / "volume.raw"
+        path.write_bytes(bytes(48))
+        with pytest.raises(ValueError, match="three positive"):
+            read_raw(path, shape=shape, dtype=np.int16, affine=np.eye(4))
+
     def test_save_nii_zarr(self, tmp_path: Path):
         tensor = torch.randn(1, 10, 12, 14)
         affine = np.diag([2.0, 3.0, 4.0, 1.0])

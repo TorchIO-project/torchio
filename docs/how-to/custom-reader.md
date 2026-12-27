@@ -42,6 +42,41 @@ print(image.spacing)  # (1.0, 1.0, 1.0) from the identity affine
     a full load through your reader. This is unchanged behavior. To opt into
     lazy access, make your reader a *lazy reader* (below).
 
+## Read a headerless raw volume
+
+For a single-channel raw file, use `read_raw` with the dimensions, data
+type and affine supplied by the scanner or exporter. The file must contain
+exactly the voxel values, with the first spatial index varying fastest.
+TorchIO does not infer these settings from a `.raw` extension.
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import numpy as np
+import torchio as tio
+from torchio.data.io import read_raw
+
+with TemporaryDirectory() as directory:
+    path = Path(directory) / "scan.raw"
+    # Four slices, each with three rows of two signed 16-bit values.
+    np.arange(24, dtype="<i2").tofile(path)
+    image = tio.ScalarImage(
+        path,
+        reader=read_raw,
+        reader_kwargs={
+            "shape": (2, 3, 4),
+            "dtype": "<i2",
+            "affine": np.diag([0.5, 0.5, 2.0, 1.0]),
+        },
+    )
+    assert image.shape == (1, 2, 3, 4)
+    assert image.data[0, 0, 0, 1] == 6  # first voxel of the second slice
+```
+
+Use `">i2"` for big-endian signed 16-bit values. The affine maps
+`(I, J, K)` indices to RAS+ world coordinates.
+
 ## Lazy custom readers
 
 !!! note "Advanced, rarely needed"
