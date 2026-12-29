@@ -148,6 +148,14 @@ class Normalize(IntensityTransform):
                     if explicit_max is not None
                     else float(compute_quantile(values, pct_high / 100.0).item())
                 )
+                if in_max <= in_min:
+                    # The data lie beyond the explicit bound, so they are all
+                    # clipped to it. Move the inferred bound to keep the range
+                    # positive, by enough to survive float32 rounding.
+                    if explicit_min is not None:
+                        in_max = in_min + max(1.0, abs(in_min))
+                    elif explicit_max is not None:
+                        in_min = in_max - max(1.0, abs(in_max))
                 in_ranges[name] = (in_min, in_max)
             params["in_ranges"] = in_ranges
 

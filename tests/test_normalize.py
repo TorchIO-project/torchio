@@ -250,13 +250,38 @@ class TestInputRangeContract:
         expected = [0.0, 0.0, 1.0] if bound == "in_min" else [0.0, 1.0, 1.0]
         torch.testing.assert_close(result.data.flatten(), torch.tensor(expected))
 
-    @pytest.mark.parametrize("bound", ["in_min", "in_max"])
-    def test_equal_inferred_and_explicit_bounds_warn(self, bound: str) -> None:
+    @pytest.mark.parametrize("scale", [1.0, 1e9])
+    @pytest.mark.parametrize(
+        ("bounds", "values", "expected"),
+        [
+            ({"in_min": -1.0}, [-10.0, -9.0, -8.0], 0.0),
+            ({"in_min": -1.0}, [-10.0, -10.0, -10.0], 0.0),
+            ({"in_min": 1.0}, [0.0, 0.5, 1.0], 0.0),
+            ({"in_max": 1.0}, [2.0, 3.0, 4.0], 1.0),
+            ({"in_max": 1.0}, [2.0, 2.0, 2.0], 1.0),
+            ({"in_max": 0.0}, [0.0, 0.5, 1.0], 1.0),
+        ],
+    )
+    def test_data_beyond_explicit_bound_are_clipped(
+        self,
+        bounds: dict[str, float],
+        values: list[float],
+        expected: float,
+        scale: float,
+    ) -> None:
+        data = torch.tensor(values).reshape(1, 1, 1, 3) * scale
+        scaled = {name: value * scale for name, value in bounds.items()}
+        subject = tio.Subject(t1=tio.ScalarImage(data))
+        result = tio.Normalize(out_min=0.0, out_max=1.0, **scaled)(subject)
+        torch.testing.assert_close(result.t1.data, torch.full_like(data, expected))
+        restored = result.apply_inverse_transform().t1.data
+        bound = next(iter(scaled.values()))
+        torch.testing.assert_close(restored, torch.full_like(data, bound))
+
+    def test_equal_explicit_bounds_warn(self) -> None:
         data = torch.tensor([0.0, 50.0, 100.0]).reshape(1, 1, 1, 3)
-        value = 100.0 if bound == "in_min" else 0.0
-        bounds: dict = {bound: value}
         with pytest.warns(RuntimeWarning, match="input range is zero"):
-            result = tio.Normalize(**bounds)(tio.ScalarImage(data))
+            result = tio.Normalize(in_min=50.0, in_max=50.0)(tio.ScalarImage(data))
         torch.testing.assert_close(result.data, data)
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is unavailable")
