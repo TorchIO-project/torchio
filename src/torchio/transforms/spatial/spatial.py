@@ -1404,6 +1404,8 @@ def _apply_spatial_to_batch(
             or not shared_input_space
         )
 
+        grid: Tensor
+        output_affine: AffineMatrix | list[AffineMatrix]
         if needs_per_subject_grid:
             grid, output_affine = _build_per_subject_image_grid(
                 name=name,
@@ -2717,12 +2719,13 @@ def _deserialize_original(mapping: dict[str, Any]) -> dict[str, TypeTargetSpace]
     Raises:
         RuntimeError: If any image is missing its recorded space.
     """
-    spaces = {
-        name: _deserialize_space(serialized) for name, serialized in mapping.items()
-    }
-    if any(space is None for space in spaces.values()):
-        msg = "Spatial inverse needs the original output space"
-        raise RuntimeError(msg)
+    spaces: dict[str, TypeTargetSpace] = {}
+    for name, serialized in mapping.items():
+        space = _deserialize_space(serialized)
+        if space is None:
+            msg = "Spatial inverse needs the original output space"
+            raise RuntimeError(msg)
+        spaces[name] = space
     return spaces
 
 
