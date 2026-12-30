@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 import torch
 
 import torchio as tio
@@ -53,6 +54,16 @@ class TestRemapLabels:
         transformed = tio.RemapLabels({1: 10, 2: 20})(subject)
         restored = transformed.apply_inverse_transform()
         torch.testing.assert_close(restored.seg.data, original)
+
+    def test_inverse_of_merge_raises(self) -> None:
+        """Merging labels 2 and 3 into 1 destroys the distinction between
+        them: inverting used to silently keep only one direction (last key
+        wins in the {v: k for k, v in ...} comprehension), which also wiped
+        out every voxel that already held label 1 before the merge."""
+        subject = _make_subject()
+        transformed = tio.RemapLabels({2: 1, 3: 1})(subject)
+        with pytest.raises(ValueError, match="cannot be undone"):
+            transformed.apply_inverse_transform()
 
     def test_leaves_scalar_unchanged(self) -> None:
         subject = _make_subject()

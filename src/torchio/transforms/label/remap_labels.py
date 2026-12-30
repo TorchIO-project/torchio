@@ -65,5 +65,12 @@ class RemapLabels(Transform):
     def inverse(self, params: dict[str, Any]) -> RemapLabels:
         """Invert by swapping keys and values."""
         remapping = params["remapping"]
+        new_values = list(remapping.values())
+        if len(set(new_values)) != len(new_values):
+            msg = (
+                f"Cannot invert {remapping!r}: it maps more than one label"
+                " to the same value, so the merge cannot be undone."
+            )
+            raise ValueError(msg)
         inverse_remapping = {v: k for k, v in remapping.items()}
         return RemapLabels(remapping=inverse_remapping, copy=False)
