@@ -98,11 +98,22 @@ class TestTransformBase:
         result = _IdentityTransform()(nifti)
         assert isinstance(result, nib.Nifti1Image)
 
-    def test_sitk_preserves_spacing(self) -> None:
-        sitk_image = sitk.Image(8, 8, 8, sitk.sitkFloat32)
-        sitk_image.SetSpacing((2.0, 2.0, 2.0))
-        result = _IdentityTransform()(sitk_image)
-        assert result.GetSpacing() == pytest.approx((2.0, 2.0, 2.0))
+    @pytest.mark.parametrize("vector", [False, True])
+    def test_sitk_flip_preserves_geometry(self, vector: bool) -> None:
+        image = sitk.Image([2, 3, 4], sitk.sitkInt16)
+        image[1, 1, 0] = 7
+        if vector:
+            image = sitk.Compose(image, 2 * image)
+        image.SetSpacing((0.5, 1.5, 2.5))
+        image.SetOrigin((10, 20, 30))
+        image.SetDirection((1, 0, 0, 0, 0, -1, 0, 1, 0))
+
+        result = tio.Flip(axes=(0,))(image)
+        assert result[0, 1, 0] == ((7, 14) if vector else 7)
+        assert result.GetSize() == image.GetSize()
+        assert result.GetSpacing() == pytest.approx(image.GetSpacing())
+        assert result.GetOrigin() == pytest.approx(image.GetOrigin())
+        assert result.GetDirection() == pytest.approx(image.GetDirection())
 
     def test_nifti_preserves_affine(self) -> None:
         affine = np.diag([2.0, 2.0, 2.0, 1.0])

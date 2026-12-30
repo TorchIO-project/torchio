@@ -411,6 +411,26 @@ class TestNibabelReader:
 
 
 class TestSimpleITKReader:
+    @pytest.mark.parametrize("vector", [False, True])
+    def test_sitk_object_matches_file(self, tmp_path: Path, vector: bool) -> None:
+        source = sitk.Image([2, 3, 4], sitk.sitkInt16)
+        source[1, 1, 0] = 7
+        if vector:
+            source = sitk.Compose(source, 2 * source)
+        source.SetSpacing((0.5, 1.5, 2.5))
+        source.SetOrigin((10, 20, 30))
+        source.SetDirection((1, 0, 0, 0, 0, -1, 0, 1, 0))
+        path = tmp_path / "image.nrrd"
+        sitk.WriteImage(source, str(path))
+
+        image = ScalarImage(source)
+        saved = ScalarImage(path)
+        torch.testing.assert_close(image.data, saved.data)
+        np.testing.assert_allclose(image.affine.numpy(), saved.affine.numpy())
+        assert image.data[:, 1, 1, 0].tolist() == ([7, 14] if vector else [7])
+        world = image.affine.numpy() @ [1, 1, 0, 1]
+        np.testing.assert_allclose(world, [-10.5, -20, 31.5, 1])
+
     def test_read_nrrd(self, tmp_path: Path):
         data = np.random.randn(10, 12, 14).astype(np.float32)
         sitk_image = sitk.GetImageFromArray(
