@@ -52,7 +52,20 @@ def get_inverse_transform(
                     stacklevel=2,
                 )
             continue
-        inverse = instance.inverse(trace.params)
+        try:
+            inverse = instance.inverse(trace.params)
+        except ValueError as error:
+            # invertible=True only means this class CAN be inverted in general;
+            # the recorded params for this particular call can still make it
+            # impossible (e.g. RemapLabels merging two labels into one). Skip
+            # just this step so earlier/later steps still get undone, instead
+            # of letting the whole Compose fail to build.
+            if warn:
+                warnings.warn(
+                    f"Could not invert {trace.name}, skipping: {error}",
+                    stacklevel=2,
+                )
+            continue
         inverse.include = trace.include
         inverse.exclude = trace.exclude
         steps.append(inverse)

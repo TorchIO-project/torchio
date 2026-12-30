@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 import torch
 
 import torchio as tio
@@ -111,6 +112,24 @@ class TestApplyInverseTransform:
         original = subject.t1.data.clone()
         restored = subject.apply_inverse_transform()
         torch.testing.assert_close(restored.t1.data, original)
+
+    def test_skips_a_step_that_cannot_invert_but_undoes_the_rest(self) -> None:
+        """A RemapLabels merge can't be undone (see test_remap_labels.py's
+        test_inverse_of_merge_raises). That must not stop earlier/later
+        steps in the same history from being undone too."""
+        subject = _make_subject()
+        original_t1 = subject.t1.data.clone()
+        pipeline = tio.Compose(
+            [
+                tio.Flip(axes=(0,)),
+                tio.RemapLabels({2: 1, 3: 1}),
+            ]
+        )
+        transformed = pipeline(subject)
+        with pytest.warns(UserWarning, match="Could not invert"):
+            restored = transformed.apply_inverse_transform()
+        # The Flip (on t1, unaffected by RemapLabels) is still undone.
+        torch.testing.assert_close(restored.t1.data, original_t1)
 
     def test_missing_included_image_is_noop(self) -> None:
         a = torch.arange(8.0).reshape(1, 2, 2, 2)
