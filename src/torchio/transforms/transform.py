@@ -631,18 +631,7 @@ def _unwrap_ndarray(batch: SubjectsBatch) -> np.ndarray:
 
 def _unwrap_sitk(batch: SubjectsBatch) -> sitk.Image:
     sub = batch.unbatch()[0]
-    image = sub.tio_default_image
-    data = image.data
-    affine = image.affine
-    array = data.cpu().numpy()
-    array = array[0] if data.shape[0] == 1 else np.moveaxis(array, 0, -1)
-    sitk_image = sitk.GetImageFromArray(array)
-    if data.shape[0] > 1:
-        sitk_image = sitk.GetImageFromArray(array, isVector=True)
-    sitk_image.SetSpacing(affine.spacing)
-    sitk_image.SetOrigin(affine.origin)
-    sitk_image.SetDirection(rearrange(affine.direction, "i j -> (i j)").tolist())
-    return sitk_image
+    return sub.tio_default_image._to_sitk()
 
 
 def _unwrap_nifti(batch: SubjectsBatch) -> nib.Nifti1Image:

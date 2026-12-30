@@ -34,6 +34,7 @@ from .backends import resolve_backend
 from .bboxes import BoundingBoxes
 from .invertible import Invertible
 from .io import ImageSource
+from .io import _sitk_to_tensor_and_affine
 from .io import default_reader
 from .io import is_nifti_zarr
 from .io import is_remote_nifti_zarr
@@ -263,21 +264,10 @@ class Image(Invertible):
         *,
         affine: AffineMatrix | npt.ArrayLike | None,
     ) -> None:
-        data = sitk.GetArrayFromImage(sitk_image)
-        n_components = sitk_image.GetNumberOfComponentsPerPixel()
-        data = data[np.newaxis] if n_components == 1 else np.moveaxis(data, -1, 0)
-        from .io import _numpy_to_tensor
-
-        tensor = _numpy_to_tensor(data.copy())
-        spacing = np.array(sitk_image.GetSpacing())
-        origin = np.array(sitk_image.GetOrigin())
-        direction = rearrange(np.array(sitk_image.GetDirection()), "(i j) -> i j", i=3)
-        affine_matrix = np.eye(4)
-        affine_matrix[:3, :3] = direction * spacing
-        affine_matrix[:3, 3] = origin
+        tensor, sitk_affine = _sitk_to_tensor_and_affine(sitk_image)
         self._init_from_tensor(
             tensor,
-            affine=affine if affine is not None else AffineMatrix(affine_matrix),
+            affine=affine if affine is not None else sitk_affine,
             channels_last=False,
         )
 
@@ -718,9 +708,9 @@ class Image(Invertible):
         if is_nifti_zarr(path):
             self._save_nii_zarr(path)
         else:
-            self._save_sitk(path, **kwargs)
+            sitk.WriteImage(self._to_sitk(), str(path), **kwargs)
 
-    def _save_sitk(self, path: Path, **kwargs: Any) -> None:
+    def _to_sitk(self) -> sitk.Image:
         from .io import _RAS_TO_LPS
 
         data = self.numpy()
@@ -739,7 +729,7 @@ class Image(Invertible):
         sitk_image.SetSpacing(lps_spacing.tolist())
         sitk_image.SetOrigin(lps_origin.tolist())
         sitk_image.SetDirection(lps_direction.ravel().tolist())
-        sitk.WriteImage(sitk_image, str(path), **kwargs)
+        return sitk_image
 
     def _save_nii_zarr(self, path: Path) -> None:
         niizarr = get_niizarr()

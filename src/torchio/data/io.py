@@ -153,6 +153,12 @@ def read_sitk(path: Path, **kwargs: Any) -> tuple[TypeImageData, np.ndarray]:
         **kwargs: Forwarded to `SimpleITK.ReadImage()`.
     """
     sitk_image = sitk.ReadImage(str(path), **kwargs)
+    return _sitk_to_tensor_and_affine(sitk_image)
+
+
+def _sitk_to_tensor_and_affine(
+    sitk_image: sitk.Image,
+) -> tuple[TypeImageData, np.ndarray]:
     data = sitk.GetArrayFromImage(sitk_image)
     n_components = sitk_image.GetNumberOfComponentsPerPixel()
     if data.ndim == 3 and n_components == 1:
