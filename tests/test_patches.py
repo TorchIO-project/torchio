@@ -168,6 +168,31 @@ class TestWeightedSampler:
         for p in patches:
             assert p.t1.spatial_shape == (4, 4, 4)
 
+    def test_patches_follow_the_weights(self) -> None:
+        weights = torch.tensor([0.0, 1.0, 0.0, 3.0, 6.0, 0.0])
+        subject = tio.Subject(
+            t1=tio.ScalarImage(torch.arange(6.0).reshape(1, 1, 1, 6)),
+            weights=tio.ScalarImage(weights.reshape(1, 1, 1, 6)),
+        )
+        torch.manual_seed(0)
+        num_patches = 2000
+        sampler = tio.WeightedSampler(subject, 1, "weights", num_patches)
+        indices = torch.tensor([int(patch.t1.data.item()) for patch in sampler])
+        frequencies = torch.bincount(indices, minlength=6) / num_patches
+        assert (frequencies[weights == 0] == 0).all()
+        torch.testing.assert_close(frequencies, weights / 10, atol=0.05, rtol=0)
+
+    def test_more_than_2_to_the_24_voxels(self) -> None:
+        shape = (1, 256, 256, 257)
+        weights = torch.zeros(shape)
+        weights[0, -1, -1, -1] = 1
+        subject = tio.Subject(
+            t1=tio.ScalarImage(weights),
+            weights=tio.ScalarImage(weights),
+        )
+        (patch,) = tio.WeightedSampler(subject, 1, "weights", num_patches=1)
+        assert patch.t1.data.item() == 1
+
 
 # ---------------------------------------------------------------------------
 # LabelSampler
