@@ -138,25 +138,9 @@ class Normalize(IntensityTransform):
             for name, img_batch in self._get_images(batch).items():
                 mask = self._get_mask(img_batch, batch)
                 values = _masked_values(img_batch.data[0], mask, name)
-                in_min = (
-                    explicit_min
-                    if explicit_min is not None
-                    else float(compute_quantile(values, pct_low / 100.0).item())
+                in_ranges[name] = _input_range(
+                    values, explicit_min, explicit_max, pct_low, pct_high
                 )
-                in_max = (
-                    explicit_max
-                    if explicit_max is not None
-                    else float(compute_quantile(values, pct_high / 100.0).item())
-                )
-                if in_max <= in_min:
-                    # The data lie beyond the explicit bound, so they are all
-                    # clipped to it. Move the inferred bound to keep the range
-                    # positive, by enough to survive float32 rounding.
-                    if explicit_min is not None:
-                        in_max = in_min + max(1.0, abs(in_min))
-                    elif explicit_max is not None:
-                        in_min = in_max - max(1.0, abs(in_max))
-                in_ranges[name] = (in_min, in_max)
             params["in_ranges"] = in_ranges
 
         if n is not None:
@@ -347,6 +331,44 @@ def _out_min_and_range(
     low = out_min
     high = cast("float", out_max)
     return low, high - low
+
+
+def _input_range(
+    values: Tensor,
+    explicit_min: float | None,
+    explicit_max: float | None,
+    pct_low: float,
+    pct_high: float,
+) -> tuple[float, float]:
+    """Combine any explicit bound with the percentile for the missing one.
+
+    Args:
+        values: One-dimensional tensor of the selected voxel values.
+        explicit_min: Lower bound given by the user, or `None` to infer it.
+        explicit_max: Upper bound given by the user, or `None` to infer it.
+        pct_low: Percentile (0-100) used to infer the lower bound.
+        pct_high: Percentile (0-100) used to infer the upper bound.
+
+    Returns:
+        `(in_min, in_max)` tuple.
+    """
+    if explicit_min is not None:
+        in_min = explicit_min
+    else:
+        in_min = float(compute_quantile(values, pct_low / 100.0).item())
+    if explicit_max is not None:
+        in_max = explicit_max
+    else:
+        in_max = float(compute_quantile(values, pct_high / 100.0).item())
+    if in_max <= in_min:
+        # The data lie beyond the explicit bound, so they are all clipped to
+        # it. Move the inferred bound to keep the range positive, by enough to
+        # survive float32 rounding.
+        if explicit_min is not None:
+            in_max = in_min + max(1.0, abs(in_min))
+        elif explicit_max is not None:
+            in_min = in_max - max(1.0, abs(in_max))
+    return in_min, in_max
 
 
 def _masked_values(
