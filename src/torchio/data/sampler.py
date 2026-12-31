@@ -261,10 +261,16 @@ class WeightedSampler(PatchSampler, IterableDataset):
             msg = f"Probability map '{self.probability_map}' is all zeros"
             raise RuntimeError(msg)
 
+        # torch.multinomial accepts at most 2**24 categories, fewer than the
+        # voxels of many images, so invert the cumulative distribution instead.
+        cumulative = flat.double().cumsum(0)
         limit = num_patches or self.num_patches
         count = 0
         while limit is None or count < limit:
-            idx_flat = torch.multinomial(flat, 1).item()
+            threshold = torch.rand(1, dtype=torch.double, device=flat.device)
+            idx_flat = torch.searchsorted(
+                cumulative, threshold * cumulative[-1], right=True
+            ).item()
             center = tuple(
                 int(x) for x in np.unravel_index(int(idx_flat), prob_data.shape)
             )
